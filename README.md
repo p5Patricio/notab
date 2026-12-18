@@ -30,8 +30,8 @@ To launch it at logon, enable **Start with Windows** in the tray menu (writes `H
 | -------------- | ---------------- |
 | Volume up      | `Ctrl+Alt+Up`    |
 | Volume down    | `Ctrl+Alt+Down`  |
-| Mute / unmute  | `Ctrl+Alt+M`     |
-| Play / pause   | `Ctrl+Alt+Space` |
+| Mute / unmute  | `Ctrl+Alt+N`     |
+| Play / pause   | `Ctrl+Alt+P`     |
 | Next track     | `Ctrl+Alt+Right` |
 | Previous track | `Ctrl+Alt+Left`  |
 
@@ -70,8 +70,8 @@ start_with_windows = false
 [hotkeys]
 volume_up = "Ctrl+Alt+Up"
 volume_down = "Ctrl+Alt+Down"
-mute = "Ctrl+Alt+M"
-play_pause = "Ctrl+Alt+Space"
+mute = "Ctrl+Alt+N"
+play_pause = "Ctrl+Alt+P"
 next_track = "Ctrl+Alt+Right"
 prev_track = "Ctrl+Alt+Left"
 ```

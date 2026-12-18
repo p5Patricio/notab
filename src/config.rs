@@ -23,8 +23,8 @@ impl Default for HotkeysConfig {
         Self {
             volume_up: "Ctrl+Alt+Up".into(),
             volume_down: "Ctrl+Alt+Down".into(),
-            mute: "Ctrl+Alt+M".into(),
-            play_pause: "Ctrl+Alt+Space".into(),
+            mute: "Ctrl+Alt+N".into(),
+            play_pause: "Ctrl+Alt+P".into(),
             next_track: "Ctrl+Alt+Right".into(),
             prev_track: "Ctrl+Alt+Left".into(),
         }
@@ -143,7 +143,8 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.volume_step, 5);
         assert!(!cfg.start_with_windows);
-        assert_eq!(cfg.hotkeys.play_pause, "Ctrl+Alt+Space");
+        assert_eq!(cfg.hotkeys.play_pause, "Ctrl+Alt+P");
+        assert_eq!(cfg.hotkeys.mute, "Ctrl+Alt+N");
         assert!(cfg.smtc_exclude_ids.iter().any(|s| s == "chrome"));
         assert!(cfg.target_processes.iter().any(|s| s == "Pear Desktop.exe"));
     }
