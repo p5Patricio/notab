@@ -118,6 +118,31 @@ pub fn toggle_mute(targets: &[String]) -> windows::core::Result<Option<bool>> {
     Ok(Some(target))
 }
 
+/// Volume and mute state of the first matching session, or `None` when the app has no session.
+pub fn target_state(targets: &[String]) -> windows::core::Result<Option<(f32, bool)>> {
+    let Some(s) = matching(targets)?.into_iter().next() else {
+        return Ok(None);
+    };
+    unsafe { Ok(Some((s.volume.GetMasterVolume()?, s.volume.GetMute()?.as_bool()))) }
+}
+
+/// Sets an absolute volume (`0.0..=1.0`) on every matching session.
+pub fn set_volume(targets: &[String], level: f32) -> windows::core::Result<bool> {
+    let list = matching(targets)?;
+    for s in &list {
+        unsafe { s.volume.SetMasterVolume(level.clamp(0.0, 1.0), std::ptr::null())? };
+    }
+    Ok(!list.is_empty())
+}
+
+pub fn set_mute(targets: &[String], muted: bool) -> windows::core::Result<bool> {
+    let list = matching(targets)?;
+    for s in &list {
+        unsafe { s.volume.SetMute(muted, std::ptr::null())? };
+    }
+    Ok(!list.is_empty())
+}
+
 pub fn list_sessions() -> windows::core::Result<Vec<SessionInfo>> {
     let mut out = Vec::new();
     for s in sessions()? {

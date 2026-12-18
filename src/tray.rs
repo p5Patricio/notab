@@ -72,6 +72,7 @@ impl Tray {
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_tooltip("NoTab")
+            .with_menu_on_left_click(false)
             .with_icon(make_icon(true))
             .build()
             .map_err(|e| format!("tray icon: {e}"))?;

@@ -5,7 +5,8 @@ A tiny native Windows tray utility, written in Rust, that controls the volume an
 - No Alt+Tab out of your game.
 - Browser tabs (Instagram Reels, YouTube, etc.) can't hijack the controls: NoTab ignores the "current" media session and targets only the app you configure.
 - Anti-cheat friendly: uses only `RegisterHotKey`. No low-level keyboard hooks (`WH_KEYBOARD_LL`), no process injection.
-- Portable single `.exe` (~800 KB), tray icon drawn in memory, no console window.
+- Portable single `.exe` (~9 MB), tray icon drawn in memory, no console window.
+- Tray flyout (left click) with now playing, artwork, transport controls and a per-app volume slider. About 13 MB of RAM while closed.
 - Handles a closed music app, no audio session, or switching output devices (speakers ↔ headphones) mid-game without crashing.
 
 ## Installation
@@ -45,7 +46,20 @@ To launch it at logon, enable **Start with Windows** in the tray menu (writes `H
 
 If a hotkey is already taken by another program, NoTab logs it, keeps the rest working, and shows `n/6 hotkeys` in the tray status. Pick another combination in `config.toml` and use **Reload configuration**.
 
+## Tray flyout
+
+Left-click the tray icon to open a small panel next to the taskbar:
+
+- Album art, title, artist and playback state of the music app.
+- Previous / play-pause / next buttons.
+- Mute button and a volume slider that only affects the music app.
+
+It closes when you click anywhere else or press `Esc` (`Space` toggles play/pause while it is open). The window is created when opened and destroyed when closed, so it uses no memory while hidden. It is built with [Slint](https://slint.dev) using the software renderer.
+
 ## Tray menu
+
+Right-click the tray icon:
+
 
 1. **NoTab - Active / Paused** — status (not clickable).
 2. **Pause hotkeys** — temporarily unregisters all hotkeys (icon turns grey).
@@ -168,7 +182,10 @@ Debug builds keep a console window and log at debug level.
 
 | File             | Responsibility                                                       |
 | ---------------- | -------------------------------------------------------------------- |
-| `src/main.rs`    | CLI, logging, single instance, Win32 message loop, worker thread     |
+| `src/main.rs`    | CLI, logging, single instance, Slint event loop, tray/menu/hotkey events |
+| `src/worker.rs`  | Background thread for WASAPI/SMTC calls and flyout snapshots         |
+| `src/flyout.rs`  | Flyout window lifecycle, positioning next to the tray, state updates |
+| `ui/flyout.slint`| Flyout layout and styling                                            |
 | `src/config.rs`  | `config.toml` load/save/defaults                                     |
 | `src/hotkeys.rs` | Hotkey parser and `RegisterHotKey` registry (hot reload)             |
 | `src/audio.rs`   | WASAPI per-session volume/mute, re-resolving the default device      |

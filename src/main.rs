@@ -5,101 +5,31 @@
 
 mod audio;
 mod config;
+mod flyout;
 mod hotkeys;
 mod media;
 mod startup;
 mod tray;
+mod worker;
 
 use config::Config;
+use flyout::FlyoutWindow;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-use hotkeys::{Action, HotkeyRegistry};
-use media::MediaCommand;
-use std::path::Path;
-use std::sync::mpsc::{self, Receiver, Sender};
+use hotkeys::HotkeyRegistry;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 use tray_icon::menu::MenuEvent;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, PostQuitMessage, SW_SHOWNORMAL, TranslateMessage};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
-
-/// Balances `CoInitializeEx` on the current thread.
-struct ComGuard(bool);
-
-impl ComGuard {
-    fn new(multithreaded: bool) -> Self {
-        let mode = if multithreaded { COINIT_MULTITHREADED } else { COINIT_APARTMENTTHREADED };
-        Self(unsafe { CoInitializeEx(None, mode) }.is_ok())
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-enum WorkerMsg {
-    Config(Arc<Config>),
-    Action(Action),
-}
-
-/// Audio/media work runs on its own MTA thread so blocking WinRT calls never
-/// stall the tray/hotkey message loop.
-fn spawn_worker(cfg: Arc<Config>) -> Sender<WorkerMsg> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || worker(cfg, rx));
-    tx
-}
-
-fn worker(mut cfg: Arc<Config>, rx: Receiver<WorkerMsg>) {
-    let _com = ComGuard::new(true);
-    for msg in rx {
-        match msg {
-            WorkerMsg::Config(c) => cfg = c,
-            WorkerMsg::Action(action) => run_action(&cfg, action),
-        }
-    }
-}
-
-fn run_action(cfg: &Config, action: Action) {
-    let step = cfg.step_scalar();
-    let targets = &cfg.target_processes;
-    let result = match action {
-        Action::VolumeUp | Action::VolumeDown => {
-            let delta = if action == Action::VolumeUp { step } else { -step };
-            audio::change_volume(targets, delta).map(|v| match v {
-                Some(v) => format!("volume {:.0}%", v * 100.0),
-                None => "no matching audio session (is the music app running?)".into(),
-            })
-        }
-        Action::Mute => audio::toggle_mute(targets).map(|m| match m {
-            Some(true) => "muted".into(),
-            Some(false) => "unmuted".into(),
-            None => "no matching audio session (is the music app running?)".into(),
-        }),
-        Action::PlayPause | Action::NextTrack | Action::PrevTrack => {
-            let cmd = match action {
-                Action::PlayPause => MediaCommand::PlayPause,
-                Action::NextTrack => MediaCommand::Next,
-                _ => MediaCommand::Previous,
-            };
-            media::send(cmd, &cfg.smtc_app_ids, &cfg.smtc_exclude_ids).map(|id| match id {
-                Some(id) => format!("sent to {id}"),
-                None => "no matching SMTC session (is the music app running?)".into(),
-            })
-        }
-    };
-    match result {
-        Ok(msg) => log::info!("{}: {msg}", action.name()),
-        Err(e) => log::warn!("{}: {e}", action.name()),
-    }
-}
+use worker::{ComGuard, WorkerMsg};
 
 fn open_with_default_app(path: &Path) {
     let file = HSTRING::from(path.as_os_str());
@@ -207,13 +137,39 @@ fn acquire_single_instance() -> bool {
     }
 }
 
+/// A click on the tray icon right after the flyout lost focus (because of that
+/// same click) must not reopen it.
+const REOPEN_GUARD: Duration = Duration::from_millis(300);
+
 struct App {
-    cfg_path: std::path::PathBuf,
+    cfg_path: PathBuf,
     cfg: Arc<Config>,
     worker: Sender<WorkerMsg>,
     registry: HotkeyRegistry,
     tray: tray::Tray,
     paused: bool,
+    flyout: Option<FlyoutWindow>,
+    flyout_closed_at: Option<Instant>,
+}
+
+thread_local! {
+    /// UI-thread state. Every event reaches it through `with_app` on the Slint event loop.
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with_app(f: impl FnOnce(&mut App)) {
+    APP.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(app) = guard.as_mut()
+        {
+            f(app);
+        }
+    });
+}
+
+/// Runs `f` on the UI thread from any thread.
+fn post(f: impl FnOnce(&mut App) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_app(f));
 }
 
 impl App {
@@ -222,11 +178,14 @@ impl App {
             self.registry.unregister_all();
             self.tray.set_status(false, "");
             log::info!("hotkeys paused");
-            return;
+        } else {
+            let n = self.registry.register_all(&self.cfg.hotkeys);
+            let detail = if n == 6 { String::new() } else { format!("{n}/6 hotkeys, see log") };
+            self.tray.set_status(true, &detail);
         }
-        let n = self.registry.register_all(&self.cfg.hotkeys);
-        let detail = if n == 6 { String::new() } else { format!("{n}/6 hotkeys, see log") };
-        self.tray.set_status(true, &detail);
+        if let Some(f) = &self.flyout {
+            f.set_hotkeys_paused(self.paused);
+        }
     }
 
     fn reload(&mut self) {
@@ -268,26 +227,57 @@ impl App {
         } else if id == *self.tray.open_logs.id() {
             open_with_default_app(&config::log_path());
         } else if id == *self.tray.quit.id() {
-            unsafe { PostQuitMessage(0) };
+            self.flyout = None;
+            let _ = slint::quit_event_loop();
         }
     }
 
-    fn handle_hotkey(&self, event: GlobalHotKeyEvent) {
+    fn handle_hotkey(&mut self, event: GlobalHotKeyEvent) {
         if event.state() != HotKeyState::Pressed {
             return;
         }
         if let Some(action) = self.registry.action_for(event.id()) {
             let _ = self.worker.send(WorkerMsg::Action(action));
+            self.request_snapshot(); // keep an open flyout in sync
         }
     }
 
-    fn drain_events(&mut self) {
-        while let Ok(e) = GlobalHotKeyEvent::receiver().try_recv() {
-            self.handle_hotkey(e);
+    fn handle_tray(&mut self, event: TrayIconEvent) {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = event {
+            if self.flyout.is_some() {
+                self.close_flyout();
+            } else if self.flyout_closed_at.is_none_or(|t| t.elapsed() > REOPEN_GUARD) {
+                self.open_flyout(Some(rect));
+            }
         }
-        while let Ok(e) = MenuEvent::receiver().try_recv() {
-            self.handle_menu(e);
+    }
+
+    fn open_flyout(&mut self, anchor: Option<tray_icon::Rect>) {
+        let on_close = || post(|app| app.close_flyout());
+        let on_refresh = || with_app(|app| app.request_snapshot());
+        match FlyoutWindow::open(self.worker.clone(), anchor, self.paused, on_close, on_refresh) {
+            Ok(f) => {
+                self.flyout = Some(f);
+                self.request_snapshot();
+            }
+            Err(e) => log::error!("{e}"),
         }
+    }
+
+    fn close_flyout(&mut self) {
+        if self.flyout.take().is_some() {
+            self.flyout_closed_at = Some(Instant::now());
+        }
+    }
+
+    fn request_snapshot(&self) {
+        let Some(f) = &self.flyout else { return };
+        let reply = Box::new(|snap| post(move |app| {
+            if let Some(f) = app.flyout.as_mut() {
+                f.apply(snap);
+            }
+        }));
+        let _ = self.worker.send(WorkerMsg::Snapshot { known_key: f.known_key(), reply });
     }
 }
 
@@ -300,30 +290,45 @@ fn run() -> Result<(), String> {
     log::info!("NoTab {} starting", env!("CARGO_PKG_VERSION"));
     let _com = ComGuard::new(false);
 
+    // Slint's winit event loop pumps all Win32 messages of this thread, including
+    // the hidden windows used by the tray icon and the hotkeys.
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attrs| {
+            use slint::winit_030::winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs.with_skip_taskbar(true).with_corner_preference(CornerPreference::Round)
+        })
+        .select()
+        .map_err(|e| format!("UI backend: {e}"))?;
+
     let cfg_path = config::config_path();
     let cfg = Arc::new(load_config(&cfg_path));
     log::info!("config: {}", cfg_path.display());
     sync_autostart(cfg.start_with_windows);
 
-    let worker = spawn_worker(cfg.clone());
+    let worker = worker::spawn(cfg.clone());
     let registry = HotkeyRegistry::new()?;
     let tray = tray::Tray::new(startup::is_enabled())?;
-    let mut app = App { cfg_path, cfg, worker, registry, tray, paused: false };
+    let mut app = App {
+        cfg_path,
+        cfg,
+        worker,
+        registry,
+        tray,
+        paused: false,
+        flyout: None,
+        flyout_closed_at: None,
+    };
     app.apply_hotkeys();
+    APP.with(|cell| *cell.borrow_mut() = Some(app));
 
-    // Native Win32 message loop: hotkey and tray windows live on this thread.
-    let mut msg = MSG::default();
-    loop {
-        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if ret.0 <= 0 {
-            break; // WM_QUIT (0) or error (-1)
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        app.drain_events();
-    }
+    GlobalHotKeyEvent::set_event_handler(Some(|e| post(move |app| app.handle_hotkey(e))));
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(|e: MenuEvent| post(move |app| app.handle_menu(e)))));
+    TrayIconEvent::set_event_handler(Some(|e| post(move |app| app.handle_tray(e))));
+
+    slint::run_event_loop_until_quit().map_err(|e| format!("event loop: {e}"))?;
+
+    // Drop the app (unregisters hotkeys, removes the tray icon) before exiting.
+    APP.with(|cell| cell.borrow_mut().take());
     log::info!("exiting");
     Ok(())
 }
