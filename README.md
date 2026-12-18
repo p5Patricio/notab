@@ -20,7 +20,15 @@ cd notab
 cargo build --release
 ```
 
-The binary is `target\release\notab.exe`. Copy it anywhere (e.g. `%LOCALAPPDATA%\Programs\NoTab\notab.exe`) and run it. A red play icon appears in the system tray.
+Then install it for the current user (no admin rights needed):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1
+```
+
+The script copies the binary to `%LOCALAPPDATA%\Programs\NoTab\notab.exe`, enables **Start with Windows**, starts NoTab and pins its tray icon so Windows 11 does not hide it in the overflow menu. Pass `-NoAutostart` to skip autostart. Run it again after every rebuild to update the installed copy.
+
+Manual alternative: the binary is `target\release\notab.exe`. Copy it anywhere (e.g. `%LOCALAPPDATA%\Programs\NoTab\notab.exe`) and run it. A red play icon appears in the system tray.
 
 To launch it at logon, enable **Start with Windows** in the tray menu (writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, no admin rights needed). If you move the `.exe` afterwards, toggle the option off and on again.
 
