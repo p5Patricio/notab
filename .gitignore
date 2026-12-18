@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.pdb
+
+# Windows
+Thumbs.db
+desktop.ini
+*.lnk
+
+# Editors
+.vscode/
+.idea/
+*.swp
+
+# Tooling
+.codegraph/
