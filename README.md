@@ -1,0 +1,169 @@
+# NoTab
+
+A tiny native Windows tray utility, written in Rust, that controls the volume and playback of **one specific music app** (YouTube Music desktop clients such as Pear Desktop by default) with global hotkeys.
+
+- No Alt+Tab out of your game.
+- Browser tabs (Instagram Reels, YouTube, etc.) can't hijack the controls: NoTab ignores the "current" media session and targets only the app you configure.
+- Anti-cheat friendly: uses only `RegisterHotKey`. No low-level keyboard hooks (`WH_KEYBOARD_LL`), no process injection.
+- Portable single `.exe` (~800 KB), tray icon drawn in memory, no console window.
+- Handles a closed music app, no audio session, or switching output devices (speakers ↔ headphones) mid-game without crashing.
+
+## Installation
+
+### From source
+
+Requirements: Windows 10/11, Rust (stable, `x86_64-pc-windows-msvc`).
+
+```powershell
+git clone https://github.com/p5Patricio/notab.git
+cd notab
+cargo build --release
+```
+
+The binary is `target\release\notab.exe`. Copy it anywhere (e.g. `%LOCALAPPDATA%\Programs\NoTab\notab.exe`) and run it. A red play icon appears in the system tray.
+
+To launch it at logon, enable **Start with Windows** in the tray menu (writes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, no admin rights needed). If you move the `.exe` afterwards, toggle the option off and on again.
+
+## Default hotkeys
+
+| Action         | Hotkey           |
+| -------------- | ---------------- |
+| Volume up      | `Ctrl+Alt+Up`    |
+| Volume down    | `Ctrl+Alt+Down`  |
+| Mute / unmute  | `Ctrl+Alt+M`     |
+| Play / pause   | `Ctrl+Alt+Space` |
+| Next track     | `Ctrl+Alt+Right` |
+| Previous track | `Ctrl+Alt+Left`  |
+
+If a hotkey is already taken by another program, NoTab logs it, keeps the rest working, and shows `n/6 hotkeys` in the tray status. Pick another combination in `config.toml` and use **Reload configuration**.
+
+## Tray menu
+
+1. **NoTab - Active / Paused** — status (not clickable).
+2. **Pause hotkeys** — temporarily unregisters all hotkeys (icon turns grey).
+3. **Open configuration** — opens `config.toml` in your default editor (Notepad as fallback).
+4. **Reload configuration** — re-reads the file and re-registers hotkeys, no restart.
+5. **Start with Windows** — synced with the `HKCU\...\Run` registry key.
+6. **Open logs** — opens `%APPDATA%\NoTab\notab.log` (truncated on every start).
+7. **Quit**.
+
+## Configuration
+
+File: `%APPDATA%\NoTab\config.toml`, created with defaults on first run.
+
+```toml
+# Executables whose audio sessions get volume/mute changes (case-insensitive).
+# Electron apps may play audio from several processes; all matching ones are changed.
+target_processes = ["YouTube Music.exe", "Pear Desktop.exe", "ytm-desktop.exe"]
+
+# Substrings that identify the SMTC (media controls) session of your app.
+smtc_app_ids = ["youtube", "pear", "ytm"]
+
+# Sessions containing any of these are ignored, even if they match above.
+smtc_exclude_ids = ["msedge", "chrome", "firefox", "brave", "opera"]
+
+# Percent per key press, 1..=50.
+volume_step = 5
+
+start_with_windows = false
+
+[hotkeys]
+volume_up = "Ctrl+Alt+Up"
+volume_down = "Ctrl+Alt+Down"
+mute = "Ctrl+Alt+M"
+play_pause = "Ctrl+Alt+Space"
+next_track = "Ctrl+Alt+Right"
+prev_track = "Ctrl+Alt+Left"
+```
+
+Hotkey syntax: modifiers `Ctrl`, `Alt`, `Shift`, `Win` joined with `+` and exactly one key: letters `A`–`Z`, digits `0`–`9`, `Up`/`Down`/`Left`/`Right`, `Space`, `Enter`, `Tab`, `Esc`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F1`–`F24`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `NumpadEnter`. Case and spaces don't matter.
+
+Example for keyboards without arrow-friendly layouts, using keys games rarely bind:
+
+```toml
+[hotkeys]
+volume_up = "Ctrl+Shift+F10"
+volume_down = "Ctrl+Shift+F9"
+mute = "Ctrl+Shift+F8"
+play_pause = "Ctrl+Shift+F7"
+next_track = "Ctrl+Shift+F12"
+prev_track = "Ctrl+Shift+F11"
+```
+
+Example for Spotify:
+
+```toml
+target_processes = ["Spotify.exe"]
+smtc_app_ids = ["spotify"]
+```
+
+Note: toggling **Start with Windows** from the tray rewrites `config.toml`, which drops any comments in it.
+
+## Diagnostics: `--list-sessions`
+
+Prints every WASAPI audio session on the default output device and every SMTC media session, marking which ones NoTab would target, then exits:
+
+```powershell
+.\notab.exe --list-sessions
+```
+
+```
+WASAPI audio sessions (default output device):
+      PID  EXE                               VOLUME  MUTED  STATE     target
+    12345  Pear Desktop.exe                     60%  no     active    yes
+    21648  msedge.exe                          100%  no     inactive
+
+SMTC media sessions:
+  SourceAppUserModelId                                         STATUS    target
+  MSEdge                                                       paused
+  com.github.th-ch.youtube-music                               playing   yes
+```
+
+Use the `EXE` column for `target_processes` and the `SourceAppUserModelId` column for `smtc_app_ids`. Because the release build has no console of its own, it attaches to the parent console; in PowerShell the prompt may reappear before the output. Redirect to a file if that bothers you: `.\notab.exe --list-sessions > sessions.txt`.
+
+### YouTube Music installed as a browser app (PWA)
+
+If YouTube Music is installed from Edge/Chrome as an app, its SMTC id looks like `music.youtube.com-...!App` (play/pause/next work), but its audio comes from `msedge.exe`/`chrome.exe`. Adding the browser to `target_processes` would change the volume of every tab, so for per-app volume use a real desktop client such as Pear Desktop.
+
+## Installing Pear Desktop (th-ch/youtube-music)
+
+Pear Desktop is the open-source YouTube Music desktop client from [th-ch/youtube-music](https://github.com/th-ch/youtube-music).
+
+1. Open the [releases page](https://github.com/th-ch/youtube-music/releases/latest).
+2. Download the Windows installer (`...Setup...exe`) or the portable build.
+3. Install, sign in, and play something.
+4. Run `notab.exe --list-sessions` and confirm its process and SMTC session show `target = yes`. If the executable name differs in your version, add it to `target_processes`.
+
+Alternatively: `winget install th-ch.YouTubeMusic` (package id may change; check `winget search "youtube music"`).
+
+## Stop the browser from grabbing media keys
+
+Chromium browsers register their tabs with Windows media controls. NoTab already ignores them, but if you also want your physical media keys to stop going to Reels:
+
+- **Chrome / Brave / Opera**: open `chrome://flags/#hardware-media-key-handling` (Brave: `brave://flags/...`, Opera: `opera://flags/...`), set **Hardware Media Key Handling** to **Disabled**, relaunch.
+- **Edge**: open `edge://flags/#hardware-media-key-handling`, set it to **Disabled**, relaunch.
+- **Firefox**: `about:config` → set `media.hardwaremediakeys.enabled` to `false`.
+
+Some browser versions removed this flag; in that case NoTab's exclusion list is what keeps them out.
+
+## Development
+
+```powershell
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+Debug builds keep a console window and log at debug level.
+
+### Layout
+
+| File             | Responsibility                                                       |
+| ---------------- | -------------------------------------------------------------------- |
+| `src/main.rs`    | CLI, logging, single instance, Win32 message loop, worker thread     |
+| `src/config.rs`  | `config.toml` load/save/defaults                                     |
+| `src/hotkeys.rs` | Hotkey parser and `RegisterHotKey` registry (hot reload)             |
+| `src/audio.rs`   | WASAPI per-session volume/mute, re-resolving the default device      |
+| `src/media.rs`   | SMTC session selection (include/exclude) and playback commands       |
+| `src/tray.rs`    | Tray icon (drawn in memory) and menu                                 |
+| `src/startup.rs` | `HKCU\...\Run` autostart                                             |
