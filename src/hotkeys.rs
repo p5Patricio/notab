@@ -29,6 +29,41 @@ impl Action {
             Action::PrevTrack => "prev_track",
         }
     }
+
+    /// Human-readable label for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::VolumeUp => "Volume up",
+            Action::VolumeDown => "Volume down",
+            Action::Mute => "Mute / unmute",
+            Action::PlayPause => "Play / pause",
+            Action::NextTrack => "Next track",
+            Action::PrevTrack => "Previous track",
+        }
+    }
+}
+
+/// All actions, in display order.
+pub const ACTIONS: [Action; 6] =
+    [Action::VolumeUp, Action::VolumeDown, Action::Mute, Action::PlayPause, Action::NextTrack, Action::PrevTrack];
+
+fn slot(cfg: &mut HotkeysConfig, action: Action) -> &mut String {
+    match action {
+        Action::VolumeUp => &mut cfg.volume_up,
+        Action::VolumeDown => &mut cfg.volume_down,
+        Action::Mute => &mut cfg.mute,
+        Action::PlayPause => &mut cfg.play_pause,
+        Action::NextTrack => &mut cfg.next_track,
+        Action::PrevTrack => &mut cfg.prev_track,
+    }
+}
+
+pub fn get_binding(cfg: &HotkeysConfig, action: Action) -> &str {
+    bindings(cfg).into_iter().find(|(a, _)| *a == action).map(|(_, t)| t).unwrap_or("")
+}
+
+pub fn set_binding(cfg: &mut HotkeysConfig, action: Action, text: &str) {
+    *slot(cfg, action) = text.to_string();
 }
 
 /// Pairs each action with its configured key combination, in a stable order.
@@ -41,6 +76,109 @@ pub fn bindings(cfg: &HotkeysConfig) -> [(Action, &str); 6] {
         (Action::NextTrack, cfg.next_track.as_str()),
         (Action::PrevTrack, cfg.prev_track.as_str()),
     ]
+}
+
+/// Config-file name of a key, the inverse of `parse_key`.
+fn key_name(code: Code) -> Option<String> {
+    let name = match code {
+        Code::ArrowUp => "Up".into(),
+        Code::ArrowDown => "Down".into(),
+        Code::ArrowLeft => "Left".into(),
+        Code::ArrowRight => "Right".into(),
+        Code::Escape => "Esc".into(),
+        other => {
+            let s = other.to_string();
+            if let Some(letter) = s.strip_prefix("Key") {
+                letter.to_string()
+            } else if let Some(digit) = s.strip_prefix("Digit") {
+                digit.to_string()
+            } else {
+                s
+            }
+        }
+    };
+    // Only names the parser understands round-trip.
+    parse_key(&name).filter(|c| *c == code).map(|_| name)
+}
+
+/// Canonical config text of a hotkey, e.g. `"Ctrl+Alt+Up"`.
+pub fn format_hotkey(mods: Modifiers, code: Code) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for (m, name) in [
+        (Modifiers::CONTROL, "Ctrl"),
+        (Modifiers::ALT, "Alt"),
+        (Modifiers::SHIFT, "Shift"),
+        (Modifiers::META, "Win"),
+    ] {
+        if mods.contains(m) {
+            parts.push(name.into());
+        }
+    }
+    parts.push(key_name(code)?);
+    Some(parts.join("+"))
+}
+
+/// Keycaps to show in the UI for a configured combination (`["Ctrl", "Alt", "↑"]`).
+/// Unparseable text is shown as-is so the user can see what is wrong.
+pub fn display_parts(text: &str) -> Vec<String> {
+    let Ok(hk) = parse_hotkey(text) else {
+        return vec![text.trim().to_string()];
+    };
+    let Some(canonical) = format_hotkey(hk.mods, hk.key) else {
+        return vec![text.trim().to_string()];
+    };
+    canonical
+        .split('+')
+        .map(|p| match p {
+            "Up" => "↑".to_string(),
+            "Down" => "↓".to_string(),
+            "Left" => "←".to_string(),
+            "Right" => "→".to_string(),
+            p => p.strip_prefix("Numpad").map(|n| format!("Num {n}")).unwrap_or_else(|| p.to_string()),
+        })
+        .collect()
+}
+
+/// Result of a key press while the hotkey editor is listening.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Capture {
+    /// Only a modifier was pressed; keep listening.
+    Incomplete,
+    /// Escape without modifiers.
+    Cancel,
+    Combo(String),
+    Invalid(String),
+}
+
+/// Turns a physical key (W3C code name such as `"KeyM"`, as reported by winit)
+/// plus held modifiers into a config combination. Layout-independent.
+pub fn combo_from_capture(code_name: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> Capture {
+    const MODIFIER_KEYS: [&str; 8] = [
+        "ControlLeft", "ControlRight", "AltLeft", "AltRight", "ShiftLeft", "ShiftRight", "SuperLeft", "SuperRight",
+    ];
+    if MODIFIER_KEYS.contains(&code_name) || code_name.starts_with("Meta") {
+        return Capture::Incomplete;
+    }
+    let mut mods = Modifiers::empty();
+    for (held, m) in [(ctrl, Modifiers::CONTROL), (alt, Modifiers::ALT), (shift, Modifiers::SHIFT), (win, Modifiers::META)] {
+        if held {
+            mods |= m;
+        }
+    }
+    if code_name == "Escape" && mods.is_empty() {
+        return Capture::Cancel;
+    }
+    let Ok(code) = Code::from_str(code_name) else {
+        return Capture::Invalid(format!("Unsupported key ({code_name})"));
+    };
+    let is_function_key = code_name.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok());
+    if mods.is_empty() && !is_function_key {
+        return Capture::Invalid("Add Ctrl, Alt, Shift or Win".into());
+    }
+    match format_hotkey(mods, code) {
+        Some(text) => Capture::Combo(text),
+        None => Capture::Invalid(format!("Unsupported key ({code_name})")),
+    }
 }
 
 fn parse_modifier(token: &str) -> Option<Modifiers> {
@@ -108,7 +246,7 @@ fn parse_key(token: &str) -> Option<Code> {
     None
 }
 
-/// Parses a human-readable combination such as `"Ctrl+Alt+Up"` or `"Win+Shift+F13"`.
+/// Parses a human-readable combination such as `"Ctrl+Alt+Up"` or `"Shift+Win+F13"`.
 pub fn parse_hotkey(text: &str) -> Result<HotKey, String> {
     let mut mods = Modifiers::empty();
     let mut key: Option<Code> = None;
@@ -149,19 +287,22 @@ impl HotkeyRegistry {
 
     /// Registers every configured hotkey. Failures (parse errors, collisions with
     /// other programs, duplicates) are logged and skipped; the rest still register.
-    /// Returns the number of hotkeys registered.
-    pub fn register_all(&mut self, cfg: &HotkeysConfig) -> usize {
+    /// Returns a short, user-facing reason for each action that failed.
+    pub fn register_all(&mut self, cfg: &HotkeysConfig) -> HashMap<Action, String> {
         self.unregister_all();
+        let mut failures = HashMap::new();
         for (action, text) in bindings(cfg) {
             let hotkey = match parse_hotkey(text) {
                 Ok(h) => h,
                 Err(e) => {
                     log::error!("{}: {e}", action.name());
+                    failures.insert(action, "Invalid combination".to_string());
                     continue;
                 }
             };
             if let Some((_, other)) = self.active.get(&hotkey.id()) {
                 log::error!("{}: '{text}' is already used by {}", action.name(), other.name());
+                failures.insert(action, format!("Already used by {}", other.label()));
                 continue;
             }
             match self.manager.register(hotkey) {
@@ -169,10 +310,13 @@ impl HotkeyRegistry {
                     log::info!("registered {} = {text}", action.name());
                     self.active.insert(hotkey.id(), (hotkey, action));
                 }
-                Err(e) => log::error!("{}: could not register '{text}' (taken by another program?): {e}", action.name()),
+                Err(e) => {
+                    log::error!("{}: could not register '{text}' (taken by another program?): {e}", action.name());
+                    failures.insert(action, "Taken by another program".to_string());
+                }
             }
         }
-        self.active.len()
+        failures
     }
 
     pub fn unregister_all(&mut self) {
@@ -260,5 +404,61 @@ mod tests {
         let a = parse_hotkey("Ctrl+Alt+M").unwrap();
         let b = parse_hotkey("alt+ctrl+m").unwrap();
         assert_eq!(a.id(), b.id());
+    }
+
+    #[test]
+    fn format_round_trips_through_parser() {
+        for text in ["Ctrl+Alt+Up", "Ctrl+Alt+N", "Shift+Win+F13", "Alt+Numpad5", "Ctrl+7", "Ctrl+Shift+Space", "F9", "Ctrl+Alt+Esc"] {
+            let hk = parse_hotkey(text).unwrap();
+            let formatted = format_hotkey(hk.mods, hk.key).unwrap();
+            assert_eq!(formatted, text, "canonical form");
+            assert_eq!(parse_hotkey(&formatted).unwrap(), hk);
+        }
+        // Non-canonical input is normalized.
+        let hk = parse_hotkey(" alt + control + m ").unwrap();
+        assert_eq!(format_hotkey(hk.mods, hk.key).unwrap(), "Ctrl+Alt+M");
+    }
+
+    #[test]
+    fn display_parts_use_symbols_and_keep_invalid_text() {
+        assert_eq!(display_parts("Ctrl+Alt+Up"), ["Ctrl", "Alt", "\u{2191}"]);
+        assert_eq!(display_parts("ctrl+alt+right"), ["Ctrl", "Alt", "\u{2192}"]);
+        assert_eq!(display_parts("Alt+Numpad5"), ["Alt", "Num 5"]);
+        assert_eq!(display_parts("Ctrl+Banana"), ["Ctrl+Banana"]);
+    }
+
+    #[test]
+    fn capture_builds_layout_independent_combos() {
+        assert_eq!(combo_from_capture("KeyQ", true, true, false, false), Capture::Combo("Ctrl+Alt+Q".into()));
+        assert_eq!(combo_from_capture("ArrowUp", true, false, true, false), Capture::Combo("Ctrl+Shift+Up".into()));
+        assert_eq!(combo_from_capture("Numpad7", false, true, false, false), Capture::Combo("Alt+Numpad7".into()));
+        assert_eq!(combo_from_capture("KeyP", false, false, true, true), Capture::Combo("Shift+Win+P".into()));
+        assert_eq!(combo_from_capture("F10", false, false, false, false), Capture::Combo("F10".into()));
+    }
+
+    #[test]
+    fn capture_waits_for_a_key_and_handles_escape() {
+        assert_eq!(combo_from_capture("ControlLeft", true, false, false, false), Capture::Incomplete);
+        assert_eq!(combo_from_capture("AltRight", false, true, false, false), Capture::Incomplete);
+        assert_eq!(combo_from_capture("SuperLeft", false, false, false, true), Capture::Incomplete);
+        assert_eq!(combo_from_capture("Escape", false, false, false, false), Capture::Cancel);
+        assert_eq!(combo_from_capture("Escape", true, false, false, false), Capture::Combo("Ctrl+Esc".into()));
+    }
+
+    #[test]
+    fn capture_rejects_plain_keys_and_unsupported_keys() {
+        assert!(matches!(combo_from_capture("KeyM", false, false, false, false), Capture::Invalid(_)));
+        assert!(matches!(combo_from_capture("Minus", true, false, false, false), Capture::Invalid(_)));
+        assert!(matches!(combo_from_capture("NotAKey", true, false, false, false), Capture::Invalid(_)));
+    }
+
+    #[test]
+    fn bindings_can_be_read_and_written() {
+        let mut cfg = HotkeysConfig::default();
+        set_binding(&mut cfg, Action::Mute, "Ctrl+Alt+F8");
+        assert_eq!(get_binding(&cfg, Action::Mute), "Ctrl+Alt+F8");
+        assert_eq!(cfg.mute, "Ctrl+Alt+F8");
+        assert_eq!(get_binding(&cfg, Action::PlayPause), "Ctrl+Alt+P");
+        assert_eq!(ACTIONS.len(), bindings(&cfg).len());
     }
 }

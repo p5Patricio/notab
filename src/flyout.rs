@@ -3,7 +3,7 @@
 //! The window is created when opened and dropped when closed, so it costs no
 //! memory while hidden.
 
-slint::include_modules!();
+use crate::ui::Flyout;
 
 use crate::hotkeys::Action;
 use crate::media::ARTWORK_SIZE;
@@ -43,6 +43,7 @@ impl FlyoutWindow {
         hotkeys_paused: bool,
         on_close: impl Fn() + Clone + 'static,
         on_refresh: impl Fn() + 'static,
+        on_open_hotkeys: impl Fn() + 'static,
     ) -> Result<Self, String> {
         let ui = Flyout::new().map_err(|e| format!("flyout: {e}"))?;
         ui.set_hotkeys_paused(hotkeys_paused);
@@ -78,6 +79,7 @@ impl FlyoutWindow {
         });
         let close = on_close.clone();
         ui.on_dismiss(close);
+        ui.on_open_hotkeys(on_open_hotkeys);
 
         // Close when the user clicks anywhere else.
         ui.window().on_winit_window_event(move |_, event| {
@@ -87,7 +89,7 @@ impl FlyoutWindow {
             EventResult::Propagate
         });
 
-        let pos = position(anchor);
+        let pos = position(anchor, WIDTH, HEIGHT);
         ui.window().set_position(pos);
         ui.show().map_err(|e| format!("show flyout: {e}"))?;
         ui.window().set_position(pos);
@@ -159,7 +161,7 @@ impl Drop for FlyoutWindow {
 
 /// Places the flyout next to the tray icon, inside the monitor's work area
 /// (so it never overlaps the taskbar, wherever the taskbar is docked).
-fn position(anchor: Option<tray_icon::Rect>) -> PhysicalPosition {
+pub(crate) fn position(anchor: Option<tray_icon::Rect>, width: f32, height: f32) -> PhysicalPosition {
     let (ax, ay) = match anchor {
         Some(r) => (
             (r.position.x + f64::from(r.size.width) / 2.0) as i32,
@@ -180,7 +182,7 @@ fn position(anchor: Option<tray_icon::Rect>) -> PhysicalPosition {
         let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         let scale = dpi_x as f32 / 96.0;
-        let (w, h, m) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32, (MARGIN * scale) as i32);
+        let (w, h, m) = ((width * scale) as i32, (height * scale) as i32, (MARGIN * scale) as i32);
         let wa = info.rcWork;
 
         let x = if ax <= wa.left {

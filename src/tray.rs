@@ -38,6 +38,7 @@ pub struct Tray {
     _icon: TrayIcon,
     menu_status: MenuItem,
     pub pause: CheckMenuItem,
+    pub hotkeys: MenuItem,
     pub open_config: MenuItem,
     pub reload: MenuItem,
     pub autostart: CheckMenuItem,
@@ -49,6 +50,7 @@ impl Tray {
     pub fn new(autostart: bool) -> Result<Self, String> {
         let menu_status = MenuItem::new("NoTab - Active", false, None);
         let pause = CheckMenuItem::new("Pause hotkeys", true, false, None);
+        let hotkeys = MenuItem::new("Edit hotkeys...", true, None);
         let open_config = MenuItem::new("Open configuration", true, None);
         let reload = MenuItem::new("Reload configuration", true, None);
         let autostart = CheckMenuItem::new("Start with Windows", true, autostart, None);
@@ -60,6 +62,7 @@ impl Tray {
             &menu_status,
             &PredefinedMenuItem::separator(),
             &pause,
+            &hotkeys,
             &open_config,
             &reload,
             &autostart,
@@ -77,7 +80,7 @@ impl Tray {
             .build()
             .map_err(|e| format!("tray icon: {e}"))?;
 
-        Ok(Self { _icon: icon, menu_status, pause, open_config, reload, autostart, open_logs, quit })
+        Ok(Self { _icon: icon, menu_status, pause, hotkeys, open_config, reload, autostart, open_logs, quit })
     }
 
     /// Updates the status line, tooltip and icon colour.

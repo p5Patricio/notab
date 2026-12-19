@@ -7,15 +7,19 @@ mod audio;
 mod config;
 mod flyout;
 mod hotkeys;
+mod hotkeys_window;
 mod media;
 mod startup;
 mod tray;
+mod ui;
 mod worker;
 
 use config::Config;
 use flyout::FlyoutWindow;
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
-use hotkeys::HotkeyRegistry;
+use hotkeys::{Action, Capture, HotkeyRegistry};
+use hotkeys_window::{HotkeysEvent, HotkeysWindow};
+use std::collections::HashMap;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -150,6 +154,11 @@ struct App {
     paused: bool,
     flyout: Option<FlyoutWindow>,
     flyout_closed_at: Option<Instant>,
+    hotkeys_window: Option<HotkeysWindow>,
+    /// Why each action is not registered, from the last registration attempt.
+    failures: HashMap<Action, String>,
+    /// Where the tray icon was last clicked, to place windows next to it.
+    last_anchor: Option<tray_icon::Rect>,
 }
 
 thread_local! {
@@ -179,13 +188,130 @@ impl App {
             self.tray.set_status(false, "");
             log::info!("hotkeys paused");
         } else {
-            let n = self.registry.register_all(&self.cfg.hotkeys);
-            let detail = if n == 6 { String::new() } else { format!("{n}/6 hotkeys, see log") };
+            self.failures = self.registry.register_all(&self.cfg.hotkeys);
+            let n = hotkeys::ACTIONS.len() - self.failures.len();
+            let detail = if self.failures.is_empty() { String::new() } else { format!("{n}/6 hotkeys, see log") };
             self.tray.set_status(true, &detail);
         }
+        self.tray.pause.set_checked(self.paused);
         if let Some(f) = &self.flyout {
             f.set_hotkeys_paused(self.paused);
         }
+        if let Some(w) = &self.hotkeys_window {
+            w.set_paused(self.paused);
+            w.set_rows(&self.cfg.hotkeys, &self.failures, self.paused);
+        }
+    }
+
+    fn set_config(&mut self, cfg: Config) {
+        if let Err(e) = cfg.save(&self.cfg_path) {
+            log::error!("saving config: {e}");
+        }
+        self.cfg = Arc::new(cfg);
+        let _ = self.worker.send(WorkerMsg::Config(self.cfg.clone()));
+    }
+
+    fn open_hotkeys(&mut self) {
+        self.close_flyout();
+        if self.hotkeys_window.is_some() {
+            return;
+        }
+        let send = |event| post(move |app| app.handle_hotkeys_event(event));
+        match HotkeysWindow::open(self.last_anchor, self.paused, send) {
+            Ok(w) => {
+                w.set_rows(&self.cfg.hotkeys, &self.failures, self.paused);
+                self.hotkeys_window = Some(w);
+            }
+            Err(e) => log::error!("{e}"),
+        }
+    }
+
+    fn close_hotkeys(&mut self) {
+        if let Some(w) = self.hotkeys_window.take()
+            && w.is_capturing()
+        {
+            self.apply_hotkeys(); // recording had unregistered them
+        }
+    }
+
+    fn handle_hotkeys_event(&mut self, event: HotkeysEvent) {
+        match event {
+            HotkeysEvent::StartCapture(action) => {
+                // Registered hotkeys would swallow the very keys being recorded.
+                self.registry.unregister_all();
+                if let Some(w) = &self.hotkeys_window {
+                    w.set_capturing(Some(action));
+                    w.set_status(&format!("Recording {}...", action.label().to_lowercase()), false);
+                }
+            }
+            HotkeysEvent::Captured(action, capture) => self.finish_capture(action, capture),
+            HotkeysEvent::CancelCapture => self.end_capture("", false),
+            HotkeysEvent::TogglePause => {
+                self.paused = !self.paused;
+                if let Some(w) = &self.hotkeys_window {
+                    w.set_capturing(None);
+                }
+                self.apply_hotkeys();
+            }
+            HotkeysEvent::ResetDefaults => {
+                let mut cfg = (*self.cfg).clone();
+                cfg.hotkeys = config::HotkeysConfig::default();
+                self.set_config(cfg);
+                self.end_capture("Restored default hotkeys", false);
+            }
+            HotkeysEvent::OpenConfig => open_with_default_app(&self.cfg_path),
+            HotkeysEvent::Close => self.close_hotkeys(),
+        }
+    }
+
+    /// Leaves recording mode, re-registers the hotkeys and shows `status`.
+    fn end_capture(&mut self, status: &str, is_error: bool) {
+        if let Some(w) = &self.hotkeys_window {
+            w.set_capturing(None);
+        }
+        self.apply_hotkeys();
+        if let Some(w) = &self.hotkeys_window {
+            w.set_status(status, is_error);
+        }
+    }
+
+    fn finish_capture(&mut self, action: Action, capture: Capture) {
+        let text = match capture {
+            Capture::Combo(text) => text,
+            Capture::Cancel => return self.end_capture("", false),
+            Capture::Invalid(reason) => {
+                // Stay in recording mode so the user can try again right away.
+                if let Some(w) = &self.hotkeys_window {
+                    w.set_status(&reason, true);
+                }
+                return;
+            }
+            Capture::Incomplete => return,
+        };
+        if let Some(other) = self.duplicate_of(action, &text) {
+            return self.end_capture(&format!("{text} is already used by {}", other.label()), true);
+        }
+        let old = (*self.cfg).clone();
+        let mut cfg = old.clone();
+        hotkeys::set_binding(&mut cfg.hotkeys, action, &text);
+        // Test the new set for real: RegisterHotKey is the only way to know if
+        // another program owns the combination.
+        let failures = self.registry.register_all(&cfg.hotkeys);
+        if failures.contains_key(&action) {
+            self.end_capture(&format!("{text} is taken by another program"), true);
+            return;
+        }
+        self.set_config(cfg);
+        log::info!("{} set to {text}", action.name());
+        self.end_capture(&format!("{} set to {text}", action.label()), false);
+    }
+
+    /// Another action already bound to the same combination, if any.
+    fn duplicate_of(&self, action: Action, text: &str) -> Option<Action> {
+        let id = hotkeys::parse_hotkey(text).ok()?.id();
+        hotkeys::bindings(&self.cfg.hotkeys).into_iter().find_map(|(other, t)| {
+            (other != action && hotkeys::parse_hotkey(t).is_ok_and(|h| h.id() == id)).then_some(other)
+        })
     }
 
     fn reload(&mut self) {
@@ -217,7 +343,12 @@ impl App {
         let id = event.id;
         if id == *self.tray.pause.id() {
             self.paused = self.tray.pause.is_checked();
+            if let Some(w) = &self.hotkeys_window {
+                w.set_capturing(None);
+            }
             self.apply_hotkeys();
+        } else if id == *self.tray.hotkeys.id() {
+            self.open_hotkeys();
         } else if id == *self.tray.open_config.id() {
             open_with_default_app(&self.cfg_path);
         } else if id == *self.tray.reload.id() {
@@ -228,6 +359,7 @@ impl App {
             open_with_default_app(&config::log_path());
         } else if id == *self.tray.quit.id() {
             self.flyout = None;
+            self.hotkeys_window = None;
             let _ = slint::quit_event_loop();
         }
     }
@@ -244,6 +376,7 @@ impl App {
 
     fn handle_tray(&mut self, event: TrayIconEvent) {
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. } = event {
+            self.last_anchor = Some(rect);
             if self.flyout.is_some() {
                 self.close_flyout();
             } else if self.flyout_closed_at.is_none_or(|t| t.elapsed() > REOPEN_GUARD) {
@@ -255,7 +388,8 @@ impl App {
     fn open_flyout(&mut self, anchor: Option<tray_icon::Rect>) {
         let on_close = || post(|app| app.close_flyout());
         let on_refresh = || with_app(|app| app.request_snapshot());
-        match FlyoutWindow::open(self.worker.clone(), anchor, self.paused, on_close, on_refresh) {
+        let on_open_hotkeys = || post(|app| app.open_hotkeys());
+        match FlyoutWindow::open(self.worker.clone(), anchor, self.paused, on_close, on_refresh, on_open_hotkeys) {
             Ok(f) => {
                 self.flyout = Some(f);
                 self.request_snapshot();
@@ -317,6 +451,9 @@ fn run() -> Result<(), String> {
         paused: false,
         flyout: None,
         flyout_closed_at: None,
+        hotkeys_window: None,
+        failures: HashMap::new(),
+        last_anchor: None,
     };
     app.apply_hotkeys();
     APP.with(|cell| *cell.borrow_mut() = Some(app));

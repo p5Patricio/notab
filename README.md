@@ -56,18 +56,30 @@ Left-click the tray icon to open a small panel next to the taskbar:
 
 It closes when you click anywhere else or press `Esc` (`Space` toggles play/pause while it is open). The window is created when opened and destroyed when closed, so it uses no memory while hidden. It is built with [Slint](https://slint.dev) using the software renderer.
 
+The keyboard button in the top-right corner opens the hotkeys window.
+
+## Hotkeys window
+
+Open it from the keyboard button in the flyout or from **Edit hotkeys...** in the tray menu. It lists every shortcut as keycaps and lets you change them without touching `config.toml`:
+
+1. Click a shortcut. NoTab temporarily unregisters all hotkeys so the keys reach the window.
+2. Press the new combination (for example `Ctrl+Alt+K`). `Esc` cancels.
+3. NoTab registers it for real. If another program already owns it, or another action uses it, the old binding stays and the window says why.
+
+Combinations need at least one of `Ctrl`, `Alt`, `Shift` or `Win` (F1–F24 also work alone). Keys are recorded by their physical position, so any keyboard layout works. Recording only reads keys sent to NoTab's own focused window: no keyboard hooks are used. Changes are saved to `config.toml` right away. The window also has a switch to pause all hotkeys, **Reset to defaults** and a shortcut to the config file.
+
 ## Tray menu
 
 Right-click the tray icon:
 
-
 1. **NoTab - Active / Paused** — status (not clickable).
 2. **Pause hotkeys** — temporarily unregisters all hotkeys (icon turns grey).
-3. **Open configuration** — opens `config.toml` in your default editor (Notepad as fallback).
-4. **Reload configuration** — re-reads the file and re-registers hotkeys, no restart.
-5. **Start with Windows** — synced with the `HKCU\...\Run` registry key.
-6. **Open logs** — opens `%APPDATA%\NoTab\notab.log` (truncated on every start).
-7. **Quit**.
+3. **Edit hotkeys...** — opens the hotkeys window.
+4. **Open configuration** — opens `config.toml` in your default editor (Notepad as fallback).
+5. **Reload configuration** — re-reads the file and re-registers hotkeys, no restart.
+6. **Start with Windows** — synced with the `HKCU\...\Run` registry key.
+7. **Open logs** — opens `%APPDATA%\NoTab\notab.log` (truncated on every start).
+8. **Quit**.
 
 ## Configuration
 
@@ -186,6 +198,10 @@ Debug builds keep a console window and log at debug level.
 | `src/worker.rs`  | Background thread for WASAPI/SMTC calls and flyout snapshots         |
 | `src/flyout.rs`  | Flyout window lifecycle, positioning next to the tray, state updates |
 | `ui/flyout.slint`| Flyout layout and styling                                            |
+| `src/hotkeys_window.rs` | Hotkeys window: listing, recording a combination from physical keys |
+| `ui/hotkeys.slint` | Hotkeys window layout                                             |
+| `ui/theme.slint` / `ui/app.slint` | Shared colours, icons and buttons / Slint entry point  |
+| `src/ui.rs`      | Rust bindings generated from the Slint files                         |
 | `src/config.rs`  | `config.toml` load/save/defaults                                     |
 | `src/hotkeys.rs` | Hotkey parser and `RegisterHotKey` registry (hot reload)             |
 | `src/audio.rs`   | WASAPI per-session volume/mute, re-resolving the default device      |
