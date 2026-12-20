@@ -49,7 +49,7 @@ export component HotkeysWindow inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 380px;
-    height: 470px;
+    height: 524px;
     background: Theme.background;
     default-font-family: "Segoe UI Variable Text";
     forward-focus: keys;
@@ -140,8 +140,14 @@ export component HotkeysWindow inherits Window {
                     }
 
                     if root.capturing == i: Text {
-                        text: "Press keys…  Esc to cancel";
+                        text: "Press keys…  Esc cancels, Del clears";
                         color: Theme.accent-hover;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    if root.capturing != i && row.keys.length == 0: Text {
+                        text: "Not set";
+                        color: Theme.text-dim;
                         font-size: 12px;
                         vertical-alignment: center;
                     }

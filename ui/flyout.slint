@@ -13,12 +13,14 @@ export component Flyout inherits Window {
     in property <image> artwork;
     in property <bool> has-artwork;
     in property <bool> hotkeys-paused;
+    in property <bool> repeat-one;
 
     callback volume-changed(float);
     callback toggle-mute();
     callback play-pause();
     callback next();
     callback previous();
+    callback toggle-repeat();
     callback dismiss();
     callback open-hotkeys();
 
@@ -131,6 +133,13 @@ export component Flyout inherits Window {
                 icon: Icons.next;
                 enabled: root.has-media;
                 clicked => { root.next(); }
+            }
+
+            IconButton {
+                icon: Icons.repeat-one;
+                size: 32px;
+                active: root.repeat-one;
+                clicked => { root.toggle-repeat(); }
             }
         }
 

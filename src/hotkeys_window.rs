@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 /// Logical size of the window; must match `ui/hotkeys.slint`.
 const WIDTH: f32 = 380.0;
-const HEIGHT: f32 = 470.0;
+const HEIGHT: f32 = 524.0;
 
 /// UI events, forwarded to the app on the UI thread.
 pub enum HotkeysEvent {

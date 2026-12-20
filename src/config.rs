@@ -12,7 +12,10 @@ pub const MAX_VOLUME_STEP: u8 = 50;
 pub struct HotkeysConfig {
     pub volume_up: String,
     pub volume_down: String,
+    /// Empty means "not bound".
     pub mute: String,
+    /// Toggles "repeat this track" through Pear Desktop's API Server.
+    pub repeat_one: String,
     pub play_pause: String,
     pub next_track: String,
     pub prev_track: String,
@@ -23,7 +26,8 @@ impl Default for HotkeysConfig {
         Self {
             volume_up: "Ctrl+Alt+Up".into(),
             volume_down: "Ctrl+Alt+Down".into(),
-            mute: "Ctrl+Alt+N".into(),
+            mute: String::new(),
+            repeat_one: "Ctrl+Alt+N".into(),
             play_pause: "Ctrl+Alt+P".into(),
             next_track: "Ctrl+Alt+Right".into(),
             prev_track: "Ctrl+Alt+Left".into(),
@@ -44,6 +48,8 @@ pub struct Config {
     pub volume_step: u8,
     pub hotkeys: HotkeysConfig,
     pub start_with_windows: bool,
+    /// Port of Pear Desktop's "API Server" plugin (used for repeat).
+    pub pear_api_port: u16,
 }
 
 impl Default for Config {
@@ -65,6 +71,7 @@ impl Default for Config {
             volume_step: 5,
             hotkeys: HotkeysConfig::default(),
             start_with_windows: false,
+            pear_api_port: crate::pear::DEFAULT_PORT,
         }
     }
 }
@@ -84,6 +91,14 @@ impl Config {
     /// Clamps out-of-range values instead of rejecting the whole file.
     pub fn normalize(&mut self) {
         self.volume_step = self.volume_step.clamp(MIN_VOLUME_STEP, MAX_VOLUME_STEP);
+        // Configs written before `repeat_one` existed bind mute to the combination
+        // that is now repeat's default. Repeat takes it; mute becomes unbound.
+        let same = |a: &str, b: &str| {
+            matches!((crate::hotkeys::parse_hotkey(a), crate::hotkeys::parse_hotkey(b)), (Ok(x), Ok(y)) if x.id() == y.id())
+        };
+        if same(&self.hotkeys.mute, &self.hotkeys.repeat_one) {
+            self.hotkeys.mute.clear();
+        }
     }
 
     /// Volume step as a scalar in `0.0..=1.0`.
@@ -144,7 +159,9 @@ mod tests {
         assert_eq!(cfg.volume_step, 5);
         assert!(!cfg.start_with_windows);
         assert_eq!(cfg.hotkeys.play_pause, "Ctrl+Alt+P");
-        assert_eq!(cfg.hotkeys.mute, "Ctrl+Alt+N");
+        assert_eq!(cfg.hotkeys.mute, "");
+        assert_eq!(cfg.hotkeys.repeat_one, "Ctrl+Alt+N");
+        assert_eq!(cfg.pear_api_port, 26538);
         assert!(cfg.smtc_exclude_ids.iter().any(|s| s == "chrome"));
         assert!(cfg.target_processes.iter().any(|s| s == "Pear Desktop.exe"));
     }
@@ -156,6 +173,18 @@ mod tests {
         assert_eq!(cfg.hotkeys.mute, "Ctrl+Shift+F9");
         assert_eq!(cfg.hotkeys.volume_up, "Ctrl+Alt+Up");
         assert_eq!(cfg.target_processes, Config::default().target_processes);
+    }
+
+    #[test]
+    fn old_mute_binding_gives_way_to_repeat() {
+        // A config from before repeat existed: mute on the new repeat default.
+        let cfg = Config::from_toml("[hotkeys]\nmute = \"ctrl+alt+n\"\n").unwrap();
+        assert_eq!(cfg.hotkeys.repeat_one, "Ctrl+Alt+N");
+        assert_eq!(cfg.hotkeys.mute, "");
+        // A mute binding on another combination is kept.
+        let cfg = Config::from_toml("[hotkeys]\nmute = \"Ctrl+Alt+M\"\n").unwrap();
+        assert_eq!(cfg.hotkeys.mute, "Ctrl+Alt+M");
+        assert_eq!(cfg.hotkeys.repeat_one, "Ctrl+Alt+N");
     }
 
     #[test]

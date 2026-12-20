@@ -32,6 +32,7 @@ pub struct FlyoutWindow {
     _refresh: Timer,
     track_key: Option<String>,
     volume_touched: Rc<Cell<Option<Instant>>>,
+    repeat_touched: Rc<Cell<Option<Instant>>>,
 }
 
 impl FlyoutWindow {
@@ -48,6 +49,7 @@ impl FlyoutWindow {
         let ui = Flyout::new().map_err(|e| format!("flyout: {e}"))?;
         ui.set_hotkeys_paused(hotkeys_paused);
         let volume_touched = Rc::new(Cell::new(None));
+        let repeat_touched = Rc::new(Cell::new(None));
 
         let (w, touched) = (worker.clone(), volume_touched.clone());
         ui.on_volume_changed(move |v| {
@@ -73,9 +75,17 @@ impl FlyoutWindow {
         ui.on_next(move || {
             let _ = w.send(WorkerMsg::Action(Action::NextTrack));
         });
-        let w = worker;
+        let w = worker.clone();
         ui.on_previous(move || {
             let _ = w.send(WorkerMsg::Action(Action::PrevTrack));
+        });
+        let (w, weak, touched) = (worker, ui.as_weak(), repeat_touched.clone());
+        ui.on_toggle_repeat(move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_repeat_one(!ui.get_repeat_one()); // optimistic
+            }
+            touched.set(Some(Instant::now()));
+            let _ = w.send(WorkerMsg::Action(Action::RepeatOne));
         });
         let close = on_close.clone();
         ui.on_dismiss(close);
@@ -98,7 +108,7 @@ impl FlyoutWindow {
         let refresh = Timer::default();
         refresh.start(TimerMode::Repeated, REFRESH, on_refresh);
 
-        Ok(Self { ui, _refresh: refresh, track_key: None, volume_touched })
+        Ok(Self { ui, _refresh: refresh, track_key: None, volume_touched, repeat_touched })
     }
 
     /// Key of the track whose artwork is already shown.
@@ -112,6 +122,12 @@ impl FlyoutWindow {
 
     pub fn apply(&mut self, snap: Snapshot) {
         let ui = &self.ui;
+        // Pear may show its authorization dialog on the first click, so keep the
+        // optimistic state a little longer than for the volume slider.
+        let repeat_fresh = self.repeat_touched.get().is_some_and(|t| t.elapsed() < VOLUME_HOLD * 2);
+        if !repeat_fresh {
+            ui.set_repeat_one(snap.repeat == Some(crate::pear::RepeatMode::One));
+        }
         match snap.audio {
             Some((volume, muted)) => {
                 ui.set_has_audio(true);

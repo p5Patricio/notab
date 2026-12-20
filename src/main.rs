@@ -9,6 +9,7 @@ mod flyout;
 mod hotkeys;
 mod hotkeys_window;
 mod media;
+mod pear;
 mod startup;
 mod tray;
 mod ui;
@@ -189,8 +190,9 @@ impl App {
             log::info!("hotkeys paused");
         } else {
             self.failures = self.registry.register_all(&self.cfg.hotkeys);
-            let n = hotkeys::ACTIONS.len() - self.failures.len();
-            let detail = if self.failures.is_empty() { String::new() } else { format!("{n}/6 hotkeys, see log") };
+            let bound = hotkeys::bindings(&self.cfg.hotkeys).iter().filter(|(_, t)| !hotkeys::is_unbound(t)).count();
+            let n = bound - self.failures.len();
+            let detail = if self.failures.is_empty() { String::new() } else { format!("{n}/{bound} hotkeys, see log") };
             self.tray.set_status(true, &detail);
         }
         self.tray.pause.set_checked(self.paused);
@@ -278,6 +280,13 @@ impl App {
     fn finish_capture(&mut self, action: Action, capture: Capture) {
         let text = match capture {
             Capture::Combo(text) => text,
+            Capture::Clear => {
+                let mut cfg = (*self.cfg).clone();
+                hotkeys::set_binding(&mut cfg.hotkeys, action, "");
+                self.set_config(cfg);
+                log::info!("{} cleared", action.name());
+                return self.end_capture(&format!("{} has no hotkey now", action.label()), false);
+            }
             Capture::Cancel => return self.end_capture("", false),
             Capture::Invalid(reason) => {
                 // Stay in recording mode so the user can try again right away.

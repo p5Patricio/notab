@@ -39,19 +39,29 @@ To launch it at logon, enable **Start with Windows** in the tray menu (writes `H
 | -------------- | ---------------- |
 | Volume up      | `Ctrl+Alt+Up`    |
 | Volume down    | `Ctrl+Alt+Down`  |
-| Mute / unmute  | `Ctrl+Alt+N`     |
 | Play / pause   | `Ctrl+Alt+P`     |
 | Next track     | `Ctrl+Alt+Right` |
 | Previous track | `Ctrl+Alt+Left`  |
+| Repeat track   | `Ctrl+Alt+N` (Pear Desktop only, see below) |
+| Mute / unmute  | not set (assign one in the hotkeys window) |
 
-If a hotkey is already taken by another program, NoTab logs it, keeps the rest working, and shows `n/6 hotkeys` in the tray status. Pick another combination in `config.toml` and use **Reload configuration**.
+If a hotkey is already taken by another program, NoTab logs it, keeps the rest working, and shows `n/m hotkeys` in the tray status. Pick another combination in `config.toml` and use **Reload configuration**.
+
+## Repeat track (Pear Desktop)
+
+`Ctrl+Alt+N` toggles **repeat this track** on and off. Pear Desktop does not expose the repeat mode through Windows media controls, so NoTab uses Pear's own **API Server** plugin over `127.0.0.1` instead:
+
+1. In Pear Desktop open **Plugins** and enable **API Server**. In its options, setting the hostname to `127.0.0.1` keeps the server off your local network (the plugin defaults to `0.0.0.0`).
+2. Press `Ctrl+Alt+N`. The first time, Pear asks whether to allow the client **NoTab**: choose **Allow**. Pear remembers it; NoTab keeps the access token in memory only.
+
+YouTube Music's repeat button cycles off → repeat all → repeat one. NoTab reads the current mode and clicks as many times as needed to switch between "repeat one" and off. The port is `pear_api_port` in `config.toml` (default `26538`). If Pear is closed or the plugin is off, the hotkey does nothing and the log says why. The flyout shows the repeat state only once NoTab has been allowed, so opening it never triggers Pear's dialog.
 
 ## Tray flyout
 
 Left-click the tray icon to open a small panel next to the taskbar:
 
 - Album art, title, artist and playback state of the music app.
-- Previous / play-pause / next buttons.
+- Previous / play-pause / next buttons, and a repeat-track toggle (red when on).
 - Mute button and a volume slider that only affects the music app.
 
 It closes when you click anywhere else or press `Esc` (`Space` toggles play/pause while it is open). The window is created when opened and destroyed when closed, so it uses no memory while hidden. It is built with [Slint](https://slint.dev) using the software renderer.
@@ -63,7 +73,7 @@ The keyboard button in the top-right corner opens the hotkeys window.
 Open it from the keyboard button in the flyout or from **Edit hotkeys...** in the tray menu. It lists every shortcut as keycaps and lets you change them without touching `config.toml`:
 
 1. Click a shortcut. NoTab temporarily unregisters all hotkeys so the keys reach the window.
-2. Press the new combination (for example `Ctrl+Alt+K`). `Esc` cancels.
+2. Press the new combination (for example `Ctrl+Alt+K`). `Esc` cancels; `Delete` or `Backspace` removes the hotkey.
 3. NoTab registers it for real. If another program already owns it, or another action uses it, the old binding stays and the window says why.
 
 Combinations need at least one of `Ctrl`, `Alt`, `Shift` or `Win` (F1–F24 also work alone). Keys are recorded by their physical position, so any keyboard layout works. Recording only reads keys sent to NoTab's own focused window: no keyboard hooks are used. Changes are saved to `config.toml` right away. The window also has a switch to pause all hotkeys, **Reset to defaults** and a shortcut to the config file.
@@ -101,16 +111,20 @@ volume_step = 5
 
 start_with_windows = false
 
+# Port of Pear Desktop's "API Server" plugin, used for repeat track.
+pear_api_port = 26538
+
 [hotkeys]
 volume_up = "Ctrl+Alt+Up"
 volume_down = "Ctrl+Alt+Down"
-mute = "Ctrl+Alt+N"
+mute = ""                # empty = no hotkey
+repeat_one = "Ctrl+Alt+N"
 play_pause = "Ctrl+Alt+P"
 next_track = "Ctrl+Alt+Right"
 prev_track = "Ctrl+Alt+Left"
 ```
 
-Hotkey syntax: modifiers `Ctrl`, `Alt`, `Shift`, `Win` joined with `+` and exactly one key: letters `A`–`Z`, digits `0`–`9`, `Up`/`Down`/`Left`/`Right`, `Space`, `Enter`, `Tab`, `Esc`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F1`–`F24`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `NumpadEnter`. Case and spaces don't matter.
+Hotkey syntax: modifiers `Ctrl`, `Alt`, `Shift`, `Win` joined with `+` and exactly one key: letters `A`–`Z`, digits `0`–`9`, `Up`/`Down`/`Left`/`Right`, `Space`, `Enter`, `Tab`, `Esc`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `Delete`, `F1`–`F24`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `NumpadEnter`. Case and spaces don't matter. An empty string leaves the action without a hotkey.
 
 Example for keyboards without arrow-friendly layouts, using keys games rarely bind:
 
@@ -119,6 +133,7 @@ Example for keyboards without arrow-friendly layouts, using keys games rarely bi
 volume_up = "Ctrl+Shift+F10"
 volume_down = "Ctrl+Shift+F9"
 mute = "Ctrl+Shift+F8"
+repeat_one = "Ctrl+Shift+F6"
 play_pause = "Ctrl+Shift+F7"
 next_track = "Ctrl+Shift+F12"
 prev_track = "Ctrl+Shift+F11"
@@ -206,5 +221,6 @@ Debug builds keep a console window and log at debug level.
 | `src/hotkeys.rs` | Hotkey parser and `RegisterHotKey` registry (hot reload)             |
 | `src/audio.rs`   | WASAPI per-session volume/mute, re-resolving the default device      |
 | `src/media.rs`   | SMTC session selection (include/exclude) and playback commands       |
+| `src/pear.rs`    | Pear Desktop API Server client (repeat mode), plain HTTP on localhost |
 | `src/tray.rs`    | Tray icon (drawn in memory) and menu                                 |
 | `src/startup.rs` | `HKCU\...\Run` autostart                                             |

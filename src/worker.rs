@@ -6,6 +6,7 @@
 use crate::config::Config;
 use crate::hotkeys::Action;
 use crate::media::{self, MediaCommand, NowPlaying};
+use crate::pear::{PearClient, RepeatMode};
 use crate::audio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +36,8 @@ pub struct Snapshot {
     /// `(volume 0..=1, muted)` of the target app's audio session.
     pub audio: Option<(f32, bool)>,
     pub media: Option<NowPlaying>,
+    /// Pear's repeat mode; `None` until NoTab has been authorized in Pear.
+    pub repeat: Option<RepeatMode>,
 }
 
 pub type SnapshotReply = Box<dyn FnOnce(Snapshot) + Send>;
@@ -56,9 +59,14 @@ pub fn spawn(cfg: Arc<Config>) -> Sender<WorkerMsg> {
 
 fn run(mut cfg: Arc<Config>, rx: Receiver<WorkerMsg>) {
     let _com = ComGuard::new(true);
+    let mut pear = PearClient::new(cfg.pear_api_port);
     for msg in rx {
         match msg {
-            WorkerMsg::Config(c) => cfg = c,
+            WorkerMsg::Config(c) => {
+                pear.set_port(c.pear_api_port);
+                cfg = c;
+            }
+            WorkerMsg::Action(Action::RepeatOne) => toggle_repeat(&mut pear),
             WorkerMsg::Action(action) => run_action(&cfg, action),
             WorkerMsg::SetVolume(v) => {
                 if let Err(e) = audio::set_volume(&cfg.target_processes, v) {
@@ -70,12 +78,12 @@ fn run(mut cfg: Arc<Config>, rx: Receiver<WorkerMsg>) {
                     log::warn!("set mute: {e}");
                 }
             }
-            WorkerMsg::Snapshot { known_key, reply } => reply(snapshot(&cfg, known_key.as_deref())),
+            WorkerMsg::Snapshot { known_key, reply } => reply(snapshot(&cfg, &mut pear, known_key.as_deref())),
         }
     }
 }
 
-fn snapshot(cfg: &Config, known_key: Option<&str>) -> Snapshot {
+fn snapshot(cfg: &Config, pear: &mut PearClient, known_key: Option<&str>) -> Snapshot {
     let audio = audio::target_state(&cfg.target_processes).unwrap_or_else(|e| {
         log::debug!("audio state: {e}");
         None
@@ -84,7 +92,24 @@ fn snapshot(cfg: &Config, known_key: Option<&str>) -> Snapshot {
         log::debug!("now playing: {e}");
         None
     });
-    Snapshot { audio, media }
+    // Only poll once authorized, so opening the flyout never pops Pear's dialog.
+    let repeat = if pear.is_authorized() {
+        pear.repeat_mode().unwrap_or_else(|e| {
+            log::debug!("repeat mode: {e}");
+            None
+        })
+    } else {
+        None
+    };
+    Snapshot { audio, media, repeat }
+}
+
+fn toggle_repeat(pear: &mut PearClient) {
+    match pear.toggle_repeat_one() {
+        Ok(RepeatMode::One) => log::info!("repeat_one: repeating the current track"),
+        Ok(_) => log::info!("repeat_one: repeat off"),
+        Err(e) => log::warn!("repeat_one: {e}"),
+    }
 }
 
 fn run_action(cfg: &Config, action: Action) {
@@ -103,6 +128,7 @@ fn run_action(cfg: &Config, action: Action) {
             Some(false) => "unmuted".into(),
             None => "no matching audio session (is the music app running?)".into(),
         }),
+        Action::RepeatOne => return, // handled by `toggle_repeat`
         Action::PlayPause | Action::NextTrack | Action::PrevTrack => {
             let cmd = match action {
                 Action::PlayPause => MediaCommand::PlayPause,

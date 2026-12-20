@@ -13,6 +13,7 @@ pub enum Action {
     VolumeUp,
     VolumeDown,
     Mute,
+    RepeatOne,
     PlayPause,
     NextTrack,
     PrevTrack,
@@ -24,6 +25,7 @@ impl Action {
             Action::VolumeUp => "volume_up",
             Action::VolumeDown => "volume_down",
             Action::Mute => "mute",
+            Action::RepeatOne => "repeat_one",
             Action::PlayPause => "play_pause",
             Action::NextTrack => "next_track",
             Action::PrevTrack => "prev_track",
@@ -36,6 +38,7 @@ impl Action {
             Action::VolumeUp => "Volume up",
             Action::VolumeDown => "Volume down",
             Action::Mute => "Mute / unmute",
+            Action::RepeatOne => "Repeat track",
             Action::PlayPause => "Play / pause",
             Action::NextTrack => "Next track",
             Action::PrevTrack => "Previous track",
@@ -44,14 +47,22 @@ impl Action {
 }
 
 /// All actions, in display order.
-pub const ACTIONS: [Action; 6] =
-    [Action::VolumeUp, Action::VolumeDown, Action::Mute, Action::PlayPause, Action::NextTrack, Action::PrevTrack];
+pub const ACTIONS: [Action; 7] = [
+    Action::VolumeUp,
+    Action::VolumeDown,
+    Action::PlayPause,
+    Action::NextTrack,
+    Action::PrevTrack,
+    Action::RepeatOne,
+    Action::Mute,
+];
 
 fn slot(cfg: &mut HotkeysConfig, action: Action) -> &mut String {
     match action {
         Action::VolumeUp => &mut cfg.volume_up,
         Action::VolumeDown => &mut cfg.volume_down,
         Action::Mute => &mut cfg.mute,
+        Action::RepeatOne => &mut cfg.repeat_one,
         Action::PlayPause => &mut cfg.play_pause,
         Action::NextTrack => &mut cfg.next_track,
         Action::PrevTrack => &mut cfg.prev_track,
@@ -67,11 +78,12 @@ pub fn set_binding(cfg: &mut HotkeysConfig, action: Action, text: &str) {
 }
 
 /// Pairs each action with its configured key combination, in a stable order.
-pub fn bindings(cfg: &HotkeysConfig) -> [(Action, &str); 6] {
+pub fn bindings(cfg: &HotkeysConfig) -> [(Action, &str); 7] {
     [
         (Action::VolumeUp, cfg.volume_up.as_str()),
         (Action::VolumeDown, cfg.volume_down.as_str()),
         (Action::Mute, cfg.mute.as_str()),
+        (Action::RepeatOne, cfg.repeat_one.as_str()),
         (Action::PlayPause, cfg.play_pause.as_str()),
         (Action::NextTrack, cfg.next_track.as_str()),
         (Action::PrevTrack, cfg.prev_track.as_str()),
@@ -121,6 +133,9 @@ pub fn format_hotkey(mods: Modifiers, code: Code) -> Option<String> {
 /// Keycaps to show in the UI for a configured combination (`["Ctrl", "Alt", "↑"]`).
 /// Unparseable text is shown as-is so the user can see what is wrong.
 pub fn display_parts(text: &str) -> Vec<String> {
+    if is_unbound(text) {
+        return Vec::new();
+    }
     let Ok(hk) = parse_hotkey(text) else {
         return vec![text.trim().to_string()];
     };
@@ -139,6 +154,11 @@ pub fn display_parts(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// An empty binding means the action has no hotkey.
+pub fn is_unbound(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// Result of a key press while the hotkey editor is listening.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Capture {
@@ -146,6 +166,8 @@ pub enum Capture {
     Incomplete,
     /// Escape without modifiers.
     Cancel,
+    /// Backspace or Delete without modifiers: remove the binding.
+    Clear,
     Combo(String),
     Invalid(String),
 }
@@ -165,8 +187,12 @@ pub fn combo_from_capture(code_name: &str, ctrl: bool, alt: bool, shift: bool, w
             mods |= m;
         }
     }
-    if code_name == "Escape" && mods.is_empty() {
-        return Capture::Cancel;
+    if mods.is_empty() {
+        match code_name {
+            "Escape" => return Capture::Cancel,
+            "Backspace" | "Delete" => return Capture::Clear,
+            _ => {}
+        }
     }
     let Ok(code) = Code::from_str(code_name) else {
         return Capture::Invalid(format!("Unsupported key ({code_name})"));
@@ -292,6 +318,9 @@ impl HotkeyRegistry {
         self.unregister_all();
         let mut failures = HashMap::new();
         for (action, text) in bindings(cfg) {
+            if is_unbound(text) {
+                continue;
+            }
             let hotkey = match parse_hotkey(text) {
                 Ok(h) => h,
                 Err(e) => {
@@ -348,8 +377,12 @@ mod tests {
 
     #[test]
     fn parses_default_bindings() {
-        for (_, text) in bindings(&HotkeysConfig::default()) {
-            parse_hotkey(text).unwrap();
+        for (action, text) in bindings(&HotkeysConfig::default()) {
+            if action == Action::Mute {
+                assert!(is_unbound(text), "mute has no default hotkey");
+            } else {
+                parse_hotkey(text).unwrap();
+            }
         }
         let ca = Modifiers::CONTROL | Modifiers::ALT;
         assert_eq!(parse_hotkey("Ctrl+Alt+Up").unwrap(), hk(ca, Code::ArrowUp));
@@ -425,6 +458,8 @@ mod tests {
         assert_eq!(display_parts("ctrl+alt+right"), ["Ctrl", "Alt", "\u{2192}"]);
         assert_eq!(display_parts("Alt+Numpad5"), ["Alt", "Num 5"]);
         assert_eq!(display_parts("Ctrl+Banana"), ["Ctrl+Banana"]);
+        assert!(display_parts("").is_empty());
+        assert!(display_parts("   ").is_empty());
     }
 
     #[test]
@@ -443,6 +478,9 @@ mod tests {
         assert_eq!(combo_from_capture("SuperLeft", false, false, false, true), Capture::Incomplete);
         assert_eq!(combo_from_capture("Escape", false, false, false, false), Capture::Cancel);
         assert_eq!(combo_from_capture("Escape", true, false, false, false), Capture::Combo("Ctrl+Esc".into()));
+        assert_eq!(combo_from_capture("Backspace", false, false, false, false), Capture::Clear);
+        assert_eq!(combo_from_capture("Delete", false, false, false, false), Capture::Clear);
+        assert_eq!(combo_from_capture("Delete", true, true, false, false), Capture::Combo("Ctrl+Alt+Delete".into()));
     }
 
     #[test]
