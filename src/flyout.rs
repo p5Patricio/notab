@@ -7,6 +7,7 @@ use crate::ui::Flyout;
 
 use crate::hotkeys::Action;
 use crate::media::ARTWORK_SIZE;
+use crate::pear::RepeatState;
 use crate::worker::{Snapshot, WorkerMsg};
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Image, PhysicalPosition, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode};
@@ -21,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// Logical size of the window; must match `ui/flyout.slint`.
 const WIDTH: f32 = 360.0;
-const HEIGHT: f32 = 200.0;
+const HEIGHT: f32 = 218.0;
 const MARGIN: f32 = 12.0;
 /// How long a slider drag wins over the polled volume.
 const VOLUME_HOLD: Duration = Duration::from_millis(1500);
@@ -33,6 +34,8 @@ pub struct FlyoutWindow {
     track_key: Option<String>,
     volume_touched: Rc<Cell<Option<Instant>>>,
     repeat_touched: Rc<Cell<Option<Instant>>>,
+    /// Last Pear state from a snapshot; decides whether a click flips the button.
+    repeat_state: Rc<Cell<RepeatState>>,
 }
 
 impl FlyoutWindow {
@@ -50,6 +53,8 @@ impl FlyoutWindow {
         ui.set_hotkeys_paused(hotkeys_paused);
         let volume_touched = Rc::new(Cell::new(None));
         let repeat_touched = Rc::new(Cell::new(None));
+        // Until the first snapshot arrives, behave as if Pear were reachable.
+        let repeat_state = Rc::new(Cell::new(RepeatState::Mode(None)));
 
         let (w, touched) = (worker.clone(), volume_touched.clone());
         ui.on_volume_changed(move |v| {
@@ -79,12 +84,16 @@ impl FlyoutWindow {
         ui.on_previous(move || {
             let _ = w.send(WorkerMsg::Action(Action::PrevTrack));
         });
-        let (w, weak, touched) = (worker, ui.as_weak(), repeat_touched.clone());
+        let (w, weak, touched, state) = (worker, ui.as_weak(), repeat_touched.clone(), repeat_state.clone());
         ui.on_toggle_repeat(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.set_repeat_one(!ui.get_repeat_one()); // optimistic
+            // Flip optimistically only when Pear answered last time; an unreachable
+            // Pear would leave the button showing a state that never happened.
+            if state.get().is_reachable() {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_repeat_one(!ui.get_repeat_one()); // the next snapshot corrects it
+                }
+                touched.set(Some(Instant::now()));
             }
-            touched.set(Some(Instant::now()));
             let _ = w.send(WorkerMsg::Action(Action::RepeatOne));
         });
         let close = on_close.clone();
@@ -108,7 +117,7 @@ impl FlyoutWindow {
         let refresh = Timer::default();
         refresh.start(TimerMode::Repeated, REFRESH, on_refresh);
 
-        Ok(Self { ui, _refresh: refresh, track_key: None, volume_touched, repeat_touched })
+        Ok(Self { ui, _refresh: refresh, track_key: None, volume_touched, repeat_touched, repeat_state })
     }
 
     /// Key of the track whose artwork is already shown.
@@ -122,11 +131,17 @@ impl FlyoutWindow {
 
     pub fn apply(&mut self, snap: Snapshot) {
         let ui = &self.ui;
+        let repeat = snap.repeat;
+        self.repeat_state.set(repeat);
+        ui.set_repeat_available(repeat.is_reachable());
+        ui.set_repeat_hint(repeat.hint().into());
         // Pear may show its authorization dialog on the first click, so keep the
-        // optimistic state a little longer than for the volume slider.
-        let repeat_fresh = self.repeat_touched.get().is_some_and(|t| t.elapsed() < VOLUME_HOLD * 2);
+        // optimistic state a little longer than for the volume slider. Only a
+        // real mode waits; unreachable or not allowed shows "off" right away.
+        let repeat_fresh = matches!(repeat, RepeatState::Mode(_))
+            && self.repeat_touched.get().is_some_and(|t| t.elapsed() < VOLUME_HOLD * 2);
         if !repeat_fresh {
-            ui.set_repeat_one(snap.repeat == Some(crate::pear::RepeatMode::One));
+            ui.set_repeat_one(repeat.is_repeat_one());
         }
         match snap.audio {
             Some((volume, muted)) => {

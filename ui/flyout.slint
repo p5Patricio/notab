@@ -14,6 +14,10 @@ export component Flyout inherits Window {
     in property <bool> has-artwork;
     in property <bool> hotkeys-paused;
     in property <bool> repeat-one;
+    // False when Pear's API Server is unreachable: the repeat button is dimmed.
+    in property <bool> repeat-available: true;
+    // Why repeat cannot work yet; empty when it can.
+    in property <string> repeat-hint;
 
     callback volume-changed(float);
     callback toggle-mute();
@@ -28,7 +32,7 @@ export component Flyout inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 360px;
-    height: 200px;
+    height: 218px;
     background: Theme.background;
     default-font-family: "Segoe UI Variable Text";
     forward-focus: keys;
@@ -113,33 +117,48 @@ export component Flyout inherits Window {
             }
         }
 
-        HorizontalLayout {
-            alignment: center;
-            spacing: 22px;
+        VerticalLayout {
+            spacing: 4px;
 
-            IconButton {
-                icon: Icons.prev;
-                enabled: root.has-media;
-                clicked => { root.previous(); }
-            }
-            IconButton {
-                icon: root.playing ? Icons.pause : Icons.play;
-                size: 44px;
-                primary: true;
-                enabled: root.has-media;
-                clicked => { root.play-pause(); }
-            }
-            IconButton {
-                icon: Icons.next;
-                enabled: root.has-media;
-                clicked => { root.next(); }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 22px;
+
+                IconButton {
+                    icon: Icons.prev;
+                    enabled: root.has-media;
+                    clicked => { root.previous(); }
+                }
+                IconButton {
+                    icon: root.playing ? Icons.pause : Icons.play;
+                    size: 44px;
+                    primary: true;
+                    enabled: root.has-media;
+                    clicked => { root.play-pause(); }
+                }
+                IconButton {
+                    icon: Icons.next;
+                    enabled: root.has-media;
+                    clicked => { root.next(); }
+                }
+
+                IconButton {
+                    icon: Icons.repeat-one;
+                    size: 32px;
+                    active: root.repeat-one;
+                    // Dimmed but still clickable, so a retry works right after enabling the plugin.
+                    opacity: root.repeat-available ? 1 : 0.35;
+                    clicked => { root.toggle-repeat(); }
+                }
             }
 
-            IconButton {
-                icon: Icons.repeat-one;
-                size: 32px;
-                active: root.repeat-one;
-                clicked => { root.toggle-repeat(); }
+            Text {
+                height: 14px;
+                text: root.repeat-hint;
+                color: Theme.text-dim;
+                font-size: 11px;
+                horizontal-alignment: center;
+                overflow: elide;
             }
         }
 

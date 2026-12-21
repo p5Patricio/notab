@@ -51,10 +51,18 @@ If a hotkey is already taken by another program, NoTab logs it, keeps the rest w
 
 `Ctrl+Alt+N` toggles **repeat this track** on and off. Pear Desktop does not expose the repeat mode through Windows media controls, so NoTab uses Pear's own **API Server** plugin over `127.0.0.1` instead:
 
-1. In Pear Desktop open **Plugins** and enable **API Server**. In its options, setting the hostname to `127.0.0.1` keeps the server off your local network (the plugin defaults to `0.0.0.0`).
-2. Press `Ctrl+Alt+N`. The first time, Pear asks whether to allow the client **NoTab**: choose **Allow**. Pear remembers it; NoTab keeps the access token in memory only.
+1. In Pear Desktop open the **Plugins** menu and enable **API Server**. If nothing listens on the port afterwards, restart Pear. In the plugin's options, setting the hostname to `127.0.0.1` keeps the server off your local network (the plugin defaults to `0.0.0.0`).
+2. Press `Ctrl+Alt+N` (or click the repeat button in the flyout). The first time, Pear asks whether to allow the client **NoTab**: choose **Allow**. Pear remembers it; NoTab keeps the access token in memory only.
 
-YouTube Music's repeat button cycles off → repeat all → repeat one. NoTab reads the current mode and clicks as many times as needed to switch between "repeat one" and off. The port is `pear_api_port` in `config.toml` (default `26538`). If Pear is closed or the plugin is off, the hotkey does nothing and the log says why. The flyout shows the repeat state only once NoTab has been allowed, so opening it never triggers Pear's dialog.
+YouTube Music's repeat button cycles off → repeat all → repeat one. NoTab reads the current mode, clicks as many times as needed to switch between "repeat one" and off, then reads the mode again to confirm it. If Pear reports a different mode (for example because it did not know the mode before the first click), NoTab sends the missing clicks once. The log records the mode Pear actually confirmed. The port is `pear_api_port` in `config.toml` (default `26538`).
+
+The flyout shows whether repeat can work:
+
+- **Enable Pear's API Server plugin**: nothing listens on the port (Pear is closed or the plugin is off). The repeat button is dimmed and does not change when clicked.
+- **Click to allow NoTab in Pear**: the plugin is on but NoTab has not been allowed yet. Clicking the button shows Pear's Allow dialog.
+- No message: the button shows the real repeat state (red when "repeat one" is on). A click flips it right away, and the next refresh corrects it if Pear disagrees.
+
+Opening the flyout never triggers Pear's dialog: until NoTab is allowed, it only checks whether the port accepts connections. If Pear is unreachable, the hotkey does nothing and the log says why.
 
 ## Tray flyout
 

@@ -6,7 +6,7 @@
 use crate::config::Config;
 use crate::hotkeys::Action;
 use crate::media::{self, MediaCommand, NowPlaying};
-use crate::pear::{PearClient, RepeatMode};
+use crate::pear::{PearClient, RepeatMode, RepeatState};
 use crate::audio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -31,13 +31,13 @@ impl Drop for ComGuard {
 }
 
 /// State shown by the flyout.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
     /// `(volume 0..=1, muted)` of the target app's audio session.
     pub audio: Option<(f32, bool)>,
     pub media: Option<NowPlaying>,
-    /// Pear's repeat mode; `None` until NoTab has been authorized in Pear.
-    pub repeat: Option<RepeatMode>,
+    /// Whether Pear's API Server is reachable, NoTab is allowed, and the repeat mode.
+    pub repeat: RepeatState,
 }
 
 pub type SnapshotReply = Box<dyn FnOnce(Snapshot) + Send>;
@@ -92,22 +92,17 @@ fn snapshot(cfg: &Config, pear: &mut PearClient, known_key: Option<&str>) -> Sna
         log::debug!("now playing: {e}");
         None
     });
-    // Only poll once authorized, so opening the flyout never pops Pear's dialog.
-    let repeat = if pear.is_authorized() {
-        pear.repeat_mode().unwrap_or_else(|e| {
-            log::debug!("repeat mode: {e}");
-            None
-        })
-    } else {
-        None
-    };
+    // Never authenticates, so opening the flyout never pops Pear's dialog.
+    let repeat = pear.repeat_state();
     Snapshot { audio, media, repeat }
 }
 
 fn toggle_repeat(pear: &mut PearClient) {
     match pear.toggle_repeat_one() {
-        Ok(RepeatMode::One) => log::info!("repeat_one: repeating the current track"),
-        Ok(_) => log::info!("repeat_one: repeat off"),
+        Ok(Some(RepeatMode::One)) => log::info!("repeat_one: repeating the current track"),
+        Ok(Some(RepeatMode::None)) => log::info!("repeat_one: repeat off"),
+        Ok(Some(RepeatMode::All)) => log::warn!("repeat_one: Pear still reports repeat all after toggling"),
+        Ok(None) => log::warn!("repeat_one: clicked repeat, but Pear did not report the resulting mode"),
         Err(e) => log::warn!("repeat_one: {e}"),
     }
 }

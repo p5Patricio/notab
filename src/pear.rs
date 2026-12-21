@@ -6,7 +6,9 @@
 //!
 //! Auth: `POST /auth/{id}` returns a JWT. The first time, Pear shows an
 //! Allow/Deny dialog and then remembers the client id, so later calls get a
-//! token without asking. The token is kept in memory only.
+//! token without asking. The token is kept in memory only. Polling for the
+//! flyout (`repeat_state`) never authenticates: without a token it only checks
+//! that the port is reachable, so it cannot pop Pear's dialog.
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -20,6 +22,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Long enough for the user to answer Pear's authorization dialog.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Pear updates the mode from player events, so it lags a click a little.
+const CONFIRM_READS: usize = 5;
+const CONFIRM_INTERVAL: Duration = Duration::from_millis(100);
+const REPEAT_MODE_PATH: &str = "/api/v1/repeat-mode";
 
 /// YouTube Music's repeat button cycles NONE -> ALL -> ONE -> NONE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +62,52 @@ pub fn clicks_between(from: RepeatMode, to: RepeatMode) -> u8 {
 /// "Repeat this track" toggles between ONE and NONE.
 pub fn toggle_target(current: RepeatMode) -> RepeatMode {
     if current == RepeatMode::One { RepeatMode::None } else { RepeatMode::One }
+}
+
+/// Clicks still needed after a toggle. None when the mode is unknown: never click blindly.
+pub fn correction_clicks(confirmed: Option<RepeatMode>, target: RepeatMode) -> u8 {
+    confirmed.map_or(0, |mode| clicks_between(mode, target))
+}
+
+/// What NoTab knows about Pear's repeat mode, for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepeatState {
+    /// Nothing listens on the API Server port: Pear is closed or the plugin is off.
+    Unavailable,
+    /// The API Server answers, but NoTab has no valid token yet.
+    NotAuthorized,
+    /// Authorized. `None` when Pear does not know the mode yet.
+    Mode(Option<RepeatMode>),
+}
+
+impl RepeatState {
+    /// Maps the result of an authorized repeat-mode read.
+    pub fn from_read(read: Result<Option<RepeatMode>, PearError>) -> Self {
+        match read {
+            Ok(mode) => Self::Mode(mode),
+            Err(PearError::Unavailable) => Self::Unavailable,
+            Err(PearError::Unauthorized) => Self::NotAuthorized,
+            // Pear answered, just not as expected: reachable, mode unknown.
+            Err(PearError::Other(_)) => Self::Mode(None),
+        }
+    }
+
+    pub fn is_reachable(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    pub fn is_repeat_one(self) -> bool {
+        self == Self::Mode(Some(RepeatMode::One))
+    }
+
+    /// Short explanation shown in the flyout; empty when repeat works.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Unavailable => "Enable Pear's API Server plugin",
+            Self::NotAuthorized => "Click to allow NoTab in Pear",
+            Self::Mode(_) => "",
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -99,29 +151,47 @@ impl PearClient {
         self.token.is_some()
     }
 
-    /// Current repeat mode. `Ok(None)` when Pear does not know it yet.
-    pub fn repeat_mode(&mut self) -> Result<Option<RepeatMode>, PearError> {
-        let body = self.authed("GET", "/api/v1/repeat-mode", None)?;
-        Ok(json_string_field(&body, "mode").and_then(|m| RepeatMode::parse(&m)))
+    /// Cheap check that something listens on the API Server port. Sends no
+    /// request, so it never triggers Pear's authorization dialog.
+    pub fn is_reachable(&self) -> bool {
+        TcpStream::connect_timeout(&local_addr(self.port), CONNECT_TIMEOUT).is_ok()
     }
 
-    /// Toggles "repeat this track" and returns the mode requested.
-    pub fn toggle_repeat_one(&mut self) -> Result<RepeatMode, PearError> {
-        // Unknown mode (no player event seen yet) is treated as NONE.
-        let current = self.repeat_mode()?.unwrap_or(RepeatMode::None);
-        let target = toggle_target(current);
-        let clicks = clicks_between(current, target);
-        if clicks > 0 {
-            let body = format!("{{\"iteration\":{clicks}}}");
-            self.authed("POST", "/api/v1/switch-repeat", Some(&body))?;
+    /// Repeat state for display. Never authenticates: without a token it only
+    /// checks reachability, and a rejected token just reports `NotAuthorized`.
+    pub fn repeat_state(&mut self) -> RepeatState {
+        if !self.is_authorized() {
+            return if self.is_reachable() { RepeatState::NotAuthorized } else { RepeatState::Unavailable };
         }
-        Ok(target)
+        let read = self.authed("GET", REPEAT_MODE_PATH, None, false).map(|body| parse_mode(&body));
+        if let Err(PearError::Other(e)) = &read {
+            log::debug!("repeat mode: {e}");
+        }
+        RepeatState::from_read(read)
     }
 
-    /// Sends a request with the token, authenticating first (and once more on 401).
-    fn authed(&mut self, method: &str, path: &str, body: Option<&str>) -> Result<String, PearError> {
+    /// Current repeat mode, authenticating if needed. `Ok(None)` when Pear does not know it yet.
+    pub fn repeat_mode(&mut self) -> Result<Option<RepeatMode>, PearError> {
+        let body = self.authed("GET", REPEAT_MODE_PATH, None, true)?;
+        Ok(parse_mode(&body))
+    }
+
+    /// Toggles "repeat this track", confirms the result with Pear and corrects
+    /// it once if needed. Returns the mode Pear reports afterwards (`None` if
+    /// it never reported one).
+    pub fn toggle_repeat_one(&mut self) -> Result<Option<RepeatMode>, PearError> {
+        toggle_and_confirm(self)
+    }
+
+    /// Sends a request with the token. When `may_authenticate`, gets a token
+    /// first (and once more on 401); otherwise a missing or rejected token
+    /// gives `Unauthorized` without contacting `/auth`.
+    fn authed(&mut self, method: &str, path: &str, body: Option<&str>, may_authenticate: bool) -> Result<String, PearError> {
         for attempt in 0..2 {
             if self.token.is_none() {
+                if !may_authenticate {
+                    return Err(PearError::Unauthorized);
+                }
                 self.token = Some(self.authenticate()?);
             }
             let token = self.token.as_deref().unwrap_or_default();
@@ -148,6 +218,71 @@ impl PearClient {
     }
 }
 
+impl RepeatButton for PearClient {
+    fn read_mode(&mut self) -> Result<Option<RepeatMode>, PearError> {
+        self.repeat_mode()
+    }
+
+    fn click(&mut self, times: u8) -> Result<(), PearError> {
+        let body = format!("{{\"iteration\":{times}}}");
+        self.authed("POST", "/api/v1/switch-repeat", Some(&body), true).map(drop)
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(CONFIRM_INTERVAL);
+    }
+}
+
+/// What the toggle needs from Pear, so its logic is testable without Pear.
+trait RepeatButton {
+    fn read_mode(&mut self) -> Result<Option<RepeatMode>, PearError>;
+    /// Clicks the repeat button `times` times.
+    fn click(&mut self, times: u8) -> Result<(), PearError>;
+    /// Waits between confirmation reads.
+    fn pause(&mut self);
+}
+
+/// Toggles between ONE and NONE, confirms, and corrects at most once.
+fn toggle_and_confirm(button: &mut impl RepeatButton) -> Result<Option<RepeatMode>, PearError> {
+    // Unknown mode (no player event seen yet): assume NONE; the confirmation
+    // below reads the real mode once the click makes Pear report it.
+    let assumed = button.read_mode()?.unwrap_or(RepeatMode::None);
+    let target = toggle_target(assumed);
+    button.click(clicks_between(assumed, target))?;
+    let confirmed = confirm(button, target)?;
+    match correction_clicks(confirmed, target) {
+        0 => Ok(confirmed),
+        fix => {
+            button.click(fix)?;
+            confirm(button, target)
+        }
+    }
+}
+
+/// Re-reads the mode until it equals `target` or the reads run out, since the
+/// first reads after a click may still be stale. Returns the last known mode.
+fn confirm(button: &mut impl RepeatButton, target: RepeatMode) -> Result<Option<RepeatMode>, PearError> {
+    let mut last = None;
+    for _ in 0..CONFIRM_READS {
+        button.pause();
+        if let Some(mode) = button.read_mode()? {
+            last = Some(mode);
+            if mode == target {
+                break;
+            }
+        }
+    }
+    Ok(last)
+}
+
+fn parse_mode(body: &str) -> Option<RepeatMode> {
+    json_string_field(body, "mode").and_then(|m| RepeatMode::parse(&m))
+}
+
+fn local_addr(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
 /// One HTTP/1.1 request to 127.0.0.1. Returns `(status, body)`.
 fn request(
     port: u16,
@@ -157,8 +292,7 @@ fn request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, String), PearError> {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| PearError::Unavailable)?;
+    let mut stream = TcpStream::connect_timeout(&local_addr(port), CONNECT_TIMEOUT).map_err(|_| PearError::Unavailable)?;
     let io = |e: std::io::Error| PearError::Other(format!("{method} {path}: {e}"));
     stream.set_read_timeout(Some(timeout)).map_err(io)?;
     stream.set_write_timeout(Some(IO_TIMEOUT)).map_err(io)?;
@@ -273,5 +407,178 @@ mod tests {
         let mut client = PearClient::new(1);
         assert_eq!(client.repeat_mode(), Err(PearError::Unavailable));
         assert!(!client.is_authorized());
+        assert!(!client.is_reachable());
+        assert_eq!(client.repeat_state(), RepeatState::Unavailable);
+    }
+
+    #[test]
+    fn open_port_without_token_is_not_authorized() {
+        // A listener that never answers: the state comes from the connect alone.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = PearClient::new(listener.local_addr().unwrap().port());
+        assert!(client.is_reachable());
+        assert_eq!(client.repeat_state(), RepeatState::NotAuthorized);
+    }
+
+    #[test]
+    fn rejected_token_never_falls_back_to_auth() {
+        // Answers 401 to everything and reports each request line.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string();
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = tx.send(line);
+            }
+        });
+        let mut client = PearClient::new(port);
+        client.token = Some("stale".into());
+        assert_eq!(client.repeat_state(), RepeatState::NotAuthorized);
+        assert!(!client.is_authorized());
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(first.starts_with("GET /api/v1/repeat-mode "), "{first}");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "no request to /auth expected");
+    }
+
+    #[test]
+    fn read_results_map_to_states() {
+        assert_eq!(RepeatState::from_read(Ok(Some(RepeatMode::One))), RepeatState::Mode(Some(RepeatMode::One)));
+        assert_eq!(RepeatState::from_read(Ok(None)), RepeatState::Mode(None));
+        assert_eq!(RepeatState::from_read(Err(PearError::Unavailable)), RepeatState::Unavailable);
+        assert_eq!(RepeatState::from_read(Err(PearError::Unauthorized)), RepeatState::NotAuthorized);
+        assert_eq!(RepeatState::from_read(Err(PearError::Other("x".into()))), RepeatState::Mode(None));
+    }
+
+    #[test]
+    fn states_drive_button_and_hint() {
+        assert!(!RepeatState::Unavailable.is_reachable());
+        assert!(RepeatState::NotAuthorized.is_reachable());
+        assert!(RepeatState::Mode(None).is_reachable());
+        assert!(RepeatState::Mode(Some(RepeatMode::One)).is_repeat_one());
+        assert!(!RepeatState::Mode(Some(RepeatMode::All)).is_repeat_one());
+        assert!(!RepeatState::Unavailable.is_repeat_one());
+        assert_eq!(RepeatState::Unavailable.hint(), "Enable Pear's API Server plugin");
+        assert_eq!(RepeatState::NotAuthorized.hint(), "Click to allow NoTab in Pear");
+        assert_eq!(RepeatState::Mode(Some(RepeatMode::One)).hint(), "");
+    }
+
+    #[test]
+    fn correction_needs_a_known_mode() {
+        assert_eq!(correction_clicks(None, RepeatMode::One), 0);
+        assert_eq!(correction_clicks(Some(RepeatMode::One), RepeatMode::One), 0);
+        assert_eq!(correction_clicks(Some(RepeatMode::None), RepeatMode::One), 2);
+        assert_eq!(correction_clicks(Some(RepeatMode::All), RepeatMode::None), 2);
+    }
+
+    /// Simulated Pear: the reported mode lags each click by `lag` reads.
+    struct FakePear {
+        actual: RepeatMode,
+        reported: Option<RepeatMode>,
+        lag: usize,
+        stale_left: usize,
+        clicked: bool,
+        ignores_clicks: bool,
+        never_reports: bool,
+        clicks: Vec<u8>,
+    }
+
+    impl FakePear {
+        fn new(actual: RepeatMode, reported: Option<RepeatMode>) -> Self {
+            Self { actual, reported, lag: 0, stale_left: 0, clicked: false, ignores_clicks: false, never_reports: false, clicks: Vec::new() }
+        }
+    }
+
+    impl RepeatButton for FakePear {
+        fn read_mode(&mut self) -> Result<Option<RepeatMode>, PearError> {
+            if self.stale_left > 0 {
+                self.stale_left -= 1;
+            } else if self.clicked && !self.never_reports {
+                self.reported = Some(self.actual);
+            }
+            Ok(self.reported)
+        }
+
+        fn click(&mut self, times: u8) -> Result<(), PearError> {
+            self.clicks.push(times);
+            if !self.ignores_clicks {
+                for _ in 0..times {
+                    self.actual = match self.actual {
+                        RepeatMode::None => RepeatMode::All,
+                        RepeatMode::All => RepeatMode::One,
+                        RepeatMode::One => RepeatMode::None,
+                    };
+                }
+            }
+            self.clicked = true;
+            self.stale_left = self.lag;
+            Ok(())
+        }
+
+        fn pause(&mut self) {}
+    }
+
+    #[test]
+    fn toggle_turns_repeat_one_on_and_off() {
+        let mut pear = FakePear::new(RepeatMode::None, Some(RepeatMode::None));
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(Some(RepeatMode::One)));
+        assert_eq!(pear.clicks, [2]);
+
+        let mut pear = FakePear::new(RepeatMode::One, Some(RepeatMode::One));
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(Some(RepeatMode::None)));
+        assert_eq!(pear.clicks, [1]);
+    }
+
+    #[test]
+    fn stale_reads_do_not_cause_extra_clicks() {
+        let mut pear = FakePear::new(RepeatMode::All, Some(RepeatMode::All));
+        pear.lag = CONFIRM_READS - 1;
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(Some(RepeatMode::One)));
+        assert_eq!(pear.clicks, [1]);
+    }
+
+    #[test]
+    fn unknown_mode_is_corrected_once_known() {
+        // Pear reports null, but the button is really on ALL: the guess (NONE)
+        // is wrong, and the confirmation fixes it.
+        let mut pear = FakePear::new(RepeatMode::All, None);
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(Some(RepeatMode::One)));
+        assert_eq!(pear.clicks, [2, 2]);
+    }
+
+    #[test]
+    fn mode_that_stays_unknown_is_not_clicked_blindly_again() {
+        let mut pear = FakePear::new(RepeatMode::None, None);
+        pear.never_reports = true;
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(None));
+        assert_eq!(pear.clicks, [2]);
+    }
+
+    #[test]
+    fn correction_happens_at_most_once() {
+        let mut pear = FakePear::new(RepeatMode::None, Some(RepeatMode::None));
+        pear.ignores_clicks = true;
+        assert_eq!(toggle_and_confirm(&mut pear), Ok(Some(RepeatMode::None)));
+        assert_eq!(pear.clicks, [2, 2]);
+    }
+
+    struct DownPear;
+
+    impl RepeatButton for DownPear {
+        fn read_mode(&mut self) -> Result<Option<RepeatMode>, PearError> {
+            Err(PearError::Unavailable)
+        }
+        fn click(&mut self, _: u8) -> Result<(), PearError> {
+            panic!("must not click when Pear is unreachable")
+        }
+        fn pause(&mut self) {}
+    }
+
+    #[test]
+    fn unreachable_pear_is_reported_without_clicking() {
+        assert_eq!(toggle_and_confirm(&mut DownPear), Err(PearError::Unavailable));
     }
 }
