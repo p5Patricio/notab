@@ -56,6 +56,8 @@ If a hotkey is already taken by another program, NoTab logs it, keeps the rest w
 
 YouTube Music's repeat button cycles off → repeat all → repeat one. NoTab reads the current mode, clicks as many times as needed to switch between "repeat one" and off, then reads the mode again to confirm it. If Pear reports a different mode (for example because it did not know the mode before the first click), NoTab sends the missing clicks once. The log records the mode Pear actually confirmed. The port is `pear_api_port` in `config.toml` (default `26538`).
 
+Repeat stays on across tracks. YouTube Music turns repeat off when you pick another song (for example from search or your library); while repeat is on, NoTab checks Pear once a second and switches "repeat one" back on. Only `Ctrl+Alt+N` (or the flyout button) turns it off. Turning repeat off in YouTube Music itself does not stick while NoTab's repeat is on, because NoTab restores it within a second. The state is kept in memory: restarting NoTab forgets it.
+
 The flyout shows whether repeat can work:
 
 - **Enable Pear's API Server plugin**: nothing listens on the port (Pear is closed or the plugin is off). The repeat button is dimmed and does not change when clicked.

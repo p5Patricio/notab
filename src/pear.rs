@@ -183,6 +183,11 @@ impl PearClient {
         toggle_and_confirm(self)
     }
 
+    /// Sets the repeat mode to `target`, confirms, and corrects at most once.
+    pub fn set_repeat(&mut self, target: RepeatMode) -> Result<Option<RepeatMode>, PearError> {
+        set_and_confirm(self, target)
+    }
+
     /// Sends a request with the token. When `may_authenticate`, gets a token
     /// first (and once more on 401); otherwise a missing or rejected token
     /// gives `Unauthorized` without contacting `/auth`.
@@ -242,12 +247,36 @@ trait RepeatButton {
     fn pause(&mut self);
 }
 
+/// Mode a "sticky" repeat must restore, if any. YouTube Music resets repeat
+/// when a new track is picked; while sticky repeat is on, anything other than
+/// ONE (once Pear reports a mode) is set back to ONE.
+pub fn sticky_restore(sticky: bool, observed: Option<RepeatMode>) -> Option<RepeatMode> {
+    match observed {
+        Some(mode) if sticky && mode != RepeatMode::One => Some(RepeatMode::One),
+        _ => None,
+    }
+}
+
 /// Toggles between ONE and NONE, confirms, and corrects at most once.
 fn toggle_and_confirm(button: &mut impl RepeatButton) -> Result<Option<RepeatMode>, PearError> {
     // Unknown mode (no player event seen yet): assume NONE; the confirmation
     // below reads the real mode once the click makes Pear report it.
     let assumed = button.read_mode()?.unwrap_or(RepeatMode::None);
     let target = toggle_target(assumed);
+    click_and_confirm(button, assumed, target)
+}
+
+/// Moves to `target` from the mode Pear reports now, confirms, corrects once.
+fn set_and_confirm(button: &mut impl RepeatButton, target: RepeatMode) -> Result<Option<RepeatMode>, PearError> {
+    let assumed = button.read_mode()?.unwrap_or(RepeatMode::None);
+    click_and_confirm(button, assumed, target)
+}
+
+fn click_and_confirm(
+    button: &mut impl RepeatButton,
+    assumed: RepeatMode,
+    target: RepeatMode,
+) -> Result<Option<RepeatMode>, PearError> {
     button.click(clicks_between(assumed, target))?;
     let confirmed = confirm(button, target)?;
     match correction_clicks(confirmed, target) {
@@ -580,5 +609,25 @@ mod tests {
     #[test]
     fn unreachable_pear_is_reported_without_clicking() {
         assert_eq!(toggle_and_confirm(&mut DownPear), Err(PearError::Unavailable));
+    }
+
+    #[test]
+    fn sticky_repeat_restores_only_known_non_one_modes() {
+        assert_eq!(sticky_restore(true, Some(RepeatMode::None)), Some(RepeatMode::One));
+        assert_eq!(sticky_restore(true, Some(RepeatMode::All)), Some(RepeatMode::One));
+        assert_eq!(sticky_restore(true, Some(RepeatMode::One)), None);
+        assert_eq!(sticky_restore(true, None), None, "unknown mode: do not click blindly");
+        assert_eq!(sticky_restore(false, Some(RepeatMode::None)), None);
+    }
+
+    #[test]
+    fn set_repeat_reaches_target_from_any_mode() {
+        let mut pear = FakePear::new(RepeatMode::None, Some(RepeatMode::None));
+        assert_eq!(set_and_confirm(&mut pear, RepeatMode::One), Ok(Some(RepeatMode::One)));
+        assert_eq!(pear.clicks, [2]);
+
+        let mut pear = FakePear::new(RepeatMode::One, Some(RepeatMode::One));
+        assert_eq!(set_and_confirm(&mut pear, RepeatMode::None), Ok(Some(RepeatMode::None)));
+        assert_eq!(pear.clicks, [1]);
     }
 }
