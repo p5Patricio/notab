@@ -58,6 +58,8 @@ YouTube Music's repeat button cycles off → repeat all → repeat one. NoTab re
 
 Repeat stays on across tracks. YouTube Music turns repeat off when you pick another song (for example from search or your library); while repeat is on, NoTab checks Pear once a second and switches "repeat one" back on. Only `Ctrl+Alt+N` (or the flyout button) turns it off. Turning repeat off in YouTube Music itself does not stick while NoTab's repeat is on, because NoTab restores it within a second. The state is kept in memory: restarting NoTab forgets it.
 
+While repeat is on, NoTab sends the track back to 0:00 during its last second instead of letting it end, so up to about a second of the ending is skipped. YouTube Music does not really loop: when a track ends it loads it again, and by then it may have queued the next track for gapless playback, which could be heard for a moment. "Repeat one" stays on as a fallback.
+
 The flyout shows whether repeat can work:
 
 - **Enable Pear's API Server plugin**: nothing listens on the port (Pear is closed or the plugin is off). The repeat button is dimmed and does not change when clicked.

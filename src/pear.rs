@@ -27,6 +27,12 @@ const CONFIRM_READS: usize = 5;
 const CONFIRM_INTERVAL: Duration = Duration::from_millis(100);
 const REPEAT_MODE_PATH: &str = "/api/v1/repeat-mode";
 
+/// How often a repeated track is checked, and how often near its end.
+const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const END_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Shorter tracks are left to YouTube Music's own repeat.
+const MIN_LOOP_SECS: u64 = 10;
+
 /// YouTube Music's repeat button cycles NONE -> ALL -> ONE -> NONE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepeatMode {
@@ -67,6 +73,41 @@ pub fn toggle_target(current: RepeatMode) -> RepeatMode {
 /// Clicks still needed after a toggle. None when the mode is unknown: never click blindly.
 pub fn correction_clicks(confirmed: Option<RepeatMode>, target: RepeatMode) -> u8 {
     confirmed.map_or(0, |mode| clicks_between(mode, target))
+}
+
+/// Playback position of the current track, in whole seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Position {
+    pub elapsed: u64,
+    pub duration: u64,
+    pub paused: bool,
+}
+
+/// What repeating the current track needs right now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoopStep {
+    /// Far from the end.
+    Wait,
+    /// About to reach the last second: check again soon.
+    Watch,
+    /// In the last second: go back to the start.
+    Restart,
+}
+
+impl Position {
+    /// A repeated track must not reach its end: YouTube Music then reloads it,
+    /// and the next track, queued ~10 s earlier for gapless playback without
+    /// looking at the repeat mode, can be heard for a moment.
+    pub fn loop_step(self) -> LoopStep {
+        if self.paused || self.duration < MIN_LOOP_SECS {
+            return LoopStep::Wait;
+        }
+        match self.duration.saturating_sub(self.elapsed) {
+            0 | 1 => LoopStep::Restart,
+            2 => LoopStep::Watch,
+            _ => LoopStep::Wait,
+        }
+    }
 }
 
 /// What NoTab knows about Pear's repeat mode, for display.
@@ -188,6 +229,29 @@ impl PearClient {
         set_and_confirm(self, target)
     }
 
+    /// Keeps the current track repeating: restarts it just before it ends, and
+    /// sets "repeat one" again if YouTube Music reset it because another track
+    /// was picked. Returns how long to wait before the next call.
+    pub fn keep_repeating(&mut self) -> Result<Duration, PearError> {
+        let song = self.authed("GET", "/api/v1/song", None, true)?;
+        match parse_position(&song).map_or(LoopStep::Wait, Position::loop_step) {
+            LoopStep::Restart => {
+                self.authed("POST", "/api/v1/seek-to", Some("{\"seconds\":0}"), true)?;
+                return Ok(CHECK_INTERVAL);
+            }
+            LoopStep::Watch => return Ok(END_CHECK_INTERVAL),
+            LoopStep::Wait => {}
+        }
+        // An unknown mode is left alone: never click blindly.
+        if self.repeat_mode()?.is_some_and(|mode| mode != RepeatMode::One) {
+            match self.set_repeat(RepeatMode::One)? {
+                Some(RepeatMode::One) => log::info!("repeat_one: track changed, repeat restored"),
+                other => log::warn!("repeat_one: could not restore repeat (Pear reports {other:?})"),
+            }
+        }
+        Ok(CHECK_INTERVAL)
+    }
+
     /// Sends a request with the token. When `may_authenticate`, gets a token
     /// first (and once more on 401); otherwise a missing or rejected token
     /// gives `Unauthorized` without contacting `/auth`.
@@ -247,16 +311,6 @@ trait RepeatButton {
     fn pause(&mut self);
 }
 
-/// Mode a "sticky" repeat must restore, if any. YouTube Music resets repeat
-/// when a new track is picked; while sticky repeat is on, anything other than
-/// ONE (once Pear reports a mode) is set back to ONE.
-pub fn sticky_restore(sticky: bool, observed: Option<RepeatMode>) -> Option<RepeatMode> {
-    match observed {
-        Some(mode) if sticky && mode != RepeatMode::One => Some(RepeatMode::One),
-        _ => None,
-    }
-}
-
 /// Toggles between ONE and NONE, confirms, and corrects at most once.
 fn toggle_and_confirm(button: &mut impl RepeatButton) -> Result<Option<RepeatMode>, PearError> {
     // Unknown mode (no player event seen yet): assume NONE; the confirmation
@@ -302,6 +356,16 @@ fn confirm(button: &mut impl RepeatButton, target: RepeatMode) -> Result<Option<
         }
     }
     Ok(last)
+}
+
+/// `None` when nothing is loaded in the player.
+fn parse_position(body: &str) -> Option<Position> {
+    let seconds = |field| json_value(body, field)?.parse::<f64>().ok().map(|n| n as u64);
+    Some(Position {
+        elapsed: seconds("elapsedSeconds")?,
+        duration: seconds("songDuration")?,
+        paused: json_value(body, "isPaused") == Some("true"),
+    })
 }
 
 fn parse_mode(body: &str) -> Option<RepeatMode> {
@@ -371,6 +435,13 @@ fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
         out.extend_from_slice(data.get(..size)?);
         data = data.get(size + 2..)?;
     }
+}
+
+/// Raw number, boolean or null value of `field`.
+fn json_value<'a>(json: &'a str, field: &str) -> Option<&'a str> {
+    let key = format!("\"{field}\"");
+    let rest = json[json.find(&key)? + key.len()..].trim_start().strip_prefix(':')?;
+    rest.split([',', '}']).next().map(str::trim)
 }
 
 /// Value of a top-level string field in a small, flat JSON object
@@ -611,13 +682,85 @@ mod tests {
         assert_eq!(toggle_and_confirm(&mut DownPear), Err(PearError::Unavailable));
     }
 
+    fn at(elapsed: u64, duration: u64) -> LoopStep {
+        Position { elapsed, duration, paused: false }.loop_step()
+    }
+
     #[test]
-    fn sticky_repeat_restores_only_known_non_one_modes() {
-        assert_eq!(sticky_restore(true, Some(RepeatMode::None)), Some(RepeatMode::One));
-        assert_eq!(sticky_restore(true, Some(RepeatMode::All)), Some(RepeatMode::One));
-        assert_eq!(sticky_restore(true, Some(RepeatMode::One)), None);
-        assert_eq!(sticky_restore(true, None), None, "unknown mode: do not click blindly");
-        assert_eq!(sticky_restore(false, Some(RepeatMode::None)), None);
+    fn repeated_track_restarts_in_its_last_second() {
+        assert_eq!(at(0, 203), LoopStep::Wait);
+        assert_eq!(at(200, 203), LoopStep::Wait);
+        assert_eq!(at(201, 203), LoopStep::Watch);
+        assert_eq!(at(202, 203), LoopStep::Restart);
+        assert_eq!(at(203, 203), LoopStep::Restart);
+        assert_eq!(at(204, 203), LoopStep::Restart);
+    }
+
+    #[test]
+    fn paused_live_and_very_short_tracks_are_left_alone() {
+        assert_eq!(Position { elapsed: 202, duration: 203, paused: true }.loop_step(), LoopStep::Wait);
+        assert_eq!(at(50, 0), LoopStep::Wait);
+        assert_eq!(at(4, 5), LoopStep::Wait);
+    }
+
+    #[test]
+    fn position_is_read_from_the_song_response() {
+        let body = r#"{"title":"a, b","isPaused":false,"songDuration":203,"elapsedSeconds":65.7,"tags":["x"]}"#;
+        assert_eq!(parse_position(body), Some(Position { elapsed: 65, duration: 203, paused: false }));
+        let last = r#"{"songDuration": 10, "elapsedSeconds": 3, "isPaused": true}"#;
+        assert_eq!(parse_position(last), Some(Position { elapsed: 3, duration: 10, paused: true }));
+        assert_eq!(parse_position(""), None);
+        assert_eq!(parse_position(r#"{"songDuration":null,"elapsedSeconds":null}"#), None);
+    }
+
+    /// Fake API Server answering `song` and `mode`; returns the request lines received.
+    fn requests_of_one_check(song: &'static str, mode: &'static str) -> (Result<Duration, PearError>, Vec<String>) {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let line = String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string();
+                let body = if line.contains("/song") { song } else { mode };
+                let _ = tx.send(line);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(format!("{head}{body}").as_bytes());
+            }
+        });
+        let mut client = PearClient::new(port);
+        client.token = Some("t".into());
+        (client.keep_repeating(), rx.try_iter().collect())
+    }
+
+    #[test]
+    fn a_check_near_the_end_seeks_to_the_start() {
+        let (wait, lines) = requests_of_one_check(
+            r#"{"songDuration":203,"elapsedSeconds":202,"isPaused":false}"#,
+            r#"{"mode":"ONE"}"#,
+        );
+        assert_eq!(wait, Ok(CHECK_INTERVAL));
+        assert_eq!(lines, ["GET /api/v1/song HTTP/1.1", "POST /api/v1/seek-to HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_check_mid_track_does_not_touch_the_player() {
+        let (wait, lines) = requests_of_one_check(
+            r#"{"songDuration":203,"elapsedSeconds":60,"isPaused":false}"#,
+            r#"{"mode":"ONE"}"#,
+        );
+        assert_eq!(wait, Ok(CHECK_INTERVAL));
+        assert_eq!(lines, ["GET /api/v1/song HTTP/1.1", "GET /api/v1/repeat-mode HTTP/1.1"]);
+    }
+
+    #[test]
+    fn a_reset_repeat_mode_is_clicked_back() {
+        let (_, lines) = requests_of_one_check(
+            r#"{"songDuration":203,"elapsedSeconds":3,"isPaused":false}"#,
+            r#"{"mode":"NONE"}"#,
+        );
+        assert!(lines.iter().any(|l| l.starts_with("POST /api/v1/switch-repeat ")), "{lines:?}");
     }
 
     #[test]

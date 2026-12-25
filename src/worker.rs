@@ -10,7 +10,7 @@ use crate::pear::{PearClient, RepeatMode, RepeatState};
 use crate::audio;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 
 /// Balances `CoInitializeEx` on the current thread.
@@ -58,37 +58,41 @@ pub fn spawn(cfg: Arc<Config>) -> Sender<WorkerMsg> {
     tx
 }
 
-/// How often sticky repeat checks that Pear still repeats the current track.
-const STICKY_CHECK: Duration = Duration::from_secs(1);
+/// Wait before retrying when Pear cannot be reached while repeating.
+const REPEAT_RETRY: Duration = Duration::from_secs(1);
 
 fn run(mut cfg: Arc<Config>, rx: Receiver<WorkerMsg>) {
     let _com = ComGuard::new(true);
     let mut pear = PearClient::new(cfg.pear_api_port);
-    // Set by the repeat hotkey; cleared only by it. YouTube Music resets repeat
-    // when another track is picked, so while this is on Pear is polled.
-    let mut sticky = false;
+    // When to check the repeated track next. Set and cleared only by the repeat
+    // hotkey (or flyout button). A deadline rather than a timeout per message,
+    // so frequent messages (the open flyout polls) cannot postpone the check.
+    let mut next_check: Option<Instant> = None;
     loop {
-        let msg = if sticky {
-            match rx.recv_timeout(STICKY_CHECK) {
-                Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => {
-                    keep_repeating(&mut pear);
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match rx.recv() {
-                Ok(msg) => msg,
-                Err(_) => break,
-            }
+        let received = match next_check {
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        if next_check.is_some_and(|at| at <= Instant::now()) {
+            let wait = pear.keep_repeating().unwrap_or_else(|e| {
+                log::debug!("repeat_one: {e}");
+                REPEAT_RETRY
+            });
+            next_check = Some(Instant::now() + wait);
+        }
+        let msg = match received {
+            Ok(msg) => msg,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
         };
         match msg {
             WorkerMsg::Config(c) => {
                 pear.set_port(c.pear_api_port);
                 cfg = c;
             }
-            WorkerMsg::Action(Action::RepeatOne) => sticky = toggle_repeat(&mut pear, sticky),
+            WorkerMsg::Action(Action::RepeatOne) => {
+                next_check = toggle_repeat(&mut pear, next_check.is_some()).then(Instant::now);
+            }
             WorkerMsg::Action(action) => run_action(&cfg, action),
             WorkerMsg::SetVolume(v) => {
                 if let Err(e) = audio::set_volume(&cfg.target_processes, v) {
@@ -119,10 +123,10 @@ fn snapshot(cfg: &Config, pear: &mut PearClient, known_key: Option<&str>) -> Sna
     Snapshot { audio, media, repeat }
 }
 
-/// Handles the repeat hotkey and returns the new sticky state. When sticky
-/// repeat is on, the hotkey always turns it off (even if Pear already reset it).
-fn toggle_repeat(pear: &mut PearClient, sticky: bool) -> bool {
-    let result = if sticky { pear.set_repeat(RepeatMode::None) } else { pear.toggle_repeat_one() };
+/// Handles the repeat hotkey and returns whether NoTab now repeats. When it
+/// already does, the hotkey always turns it off (even if Pear reset the mode).
+fn toggle_repeat(pear: &mut PearClient, repeating: bool) -> bool {
+    let result = if repeating { pear.set_repeat(RepeatMode::None) } else { pear.toggle_repeat_one() };
     match &result {
         Ok(Some(RepeatMode::One)) => log::info!("repeat_one: repeating tracks until the hotkey is pressed again"),
         Ok(Some(RepeatMode::None)) => log::info!("repeat_one: repeat off"),
@@ -130,25 +134,7 @@ fn toggle_repeat(pear: &mut PearClient, sticky: bool) -> bool {
         Ok(None) => log::warn!("repeat_one: clicked repeat, but Pear did not report the resulting mode"),
         Err(e) => log::warn!("repeat_one: {e}"),
     }
-    !sticky && matches!(result, Ok(Some(RepeatMode::One)))
-}
-
-/// Puts "repeat one" back after YouTube Music reset it (new track picked).
-fn keep_repeating(pear: &mut PearClient) {
-    let observed = match pear.repeat_mode() {
-        Ok(mode) => mode,
-        Err(e) => {
-            log::debug!("sticky repeat: {e}");
-            return;
-        }
-    };
-    if let Some(target) = crate::pear::sticky_restore(true, observed) {
-        match pear.set_repeat(target) {
-            Ok(Some(RepeatMode::One)) => log::info!("repeat_one: track changed, repeat restored"),
-            Ok(other) => log::warn!("repeat_one: could not restore repeat (Pear reports {other:?})"),
-            Err(e) => log::warn!("repeat_one: restoring repeat: {e}"),
-        }
-    }
+    !repeating && matches!(result, Ok(Some(RepeatMode::One)))
 }
 
 fn run_action(cfg: &Config, action: Action) {
